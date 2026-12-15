@@ -2,8 +2,9 @@ import type { Language } from "../types";
 
 type TextMap = Record<string, string>;
 
-const textOriginals = new WeakMap<Text, string>();
-const attrOriginals = new WeakMap<Element, Record<string, string>>();
+type Translation = { original: string; rendered: string };
+const textOriginals = new WeakMap<Text, Translation>();
+const attrOriginals = new WeakMap<Element, Record<string, Translation>>();
 
 function shouldSkipElement(element: Element) {
   return Boolean(element.closest("[data-no-translate], [data-dynamic-text]"));
@@ -19,7 +20,7 @@ function translateValue(value: string, language: Language, dictionary: TextMap) 
   if (!trimmed) return value;
   const normalized = trimmed.replace(/\s+/g, " ");
   const translated = dictionary[trimmed] || dictionary[normalized];
-  if (!translated) return value;
+  if (typeof translated !== "string") return value;
   return value.replace(trimmed, translated);
 }
 
@@ -46,9 +47,13 @@ export function translatePublicDom(
   while (walker.nextNode()) textNodes.push(walker.currentNode as Text);
 
   textNodes.forEach((node) => {
-    const original = textOriginals.get(node) || node.textContent || "";
-    textOriginals.set(node, original);
-    node.textContent = translateValue(original, language, dictionary);
+    // React may reuse a node for different content between renders.
+    const current = node.data;
+    const previous = textOriginals.get(node);
+    const original = current === previous?.rendered ? previous.original : current;
+    const rendered = translateValue(original, language, dictionary);
+    textOriginals.set(node, { original, rendered });
+    if (rendered !== current) node.data = rendered;
   });
 
   root.querySelectorAll?.("[placeholder], [aria-label], [title]").forEach(
@@ -58,12 +63,11 @@ export function translatePublicDom(
       ["placeholder", "aria-label", "title"].forEach((attribute) => {
         const current = element.getAttribute(attribute);
         if (!current) return;
-        const original = originals[attribute] || current;
-        originals[attribute] = original;
-        element.setAttribute(
-          attribute,
-          translateValue(original, language, dictionary),
-        );
+        const previous = originals[attribute];
+        const original = current === previous?.rendered ? previous.original : current;
+        const rendered = translateValue(original, language, dictionary);
+        originals[attribute] = { original, rendered };
+        if (rendered !== current) element.setAttribute(attribute, rendered);
       });
       attrOriginals.set(element, originals);
     },

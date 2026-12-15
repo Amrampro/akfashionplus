@@ -651,21 +651,26 @@ function App() {
     page.startsWith("cashier-");
 
   useEffect(() => {
-    if (isWorkspaceArea) return;
+    if (page.startsWith("admin-") || page.startsWith("cashier-")) return;
     const applyTranslations = () => {
       translatePublicDom(document.body, language, t);
     };
-    const timer = window.setTimeout(applyTranslations, 0);
+    applyTranslations();
+    let frame = 0;
     const observer = new MutationObserver(() => {
-      window.setTimeout(applyTranslations, 0);
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        applyTranslations();
+      });
     });
     observer.observe(document.body, {
       childList: true,
       subtree: true,
       characterData: true,
+      attributeFilter: ["placeholder", "title", "aria-label"],
     });
     return () => {
-      window.clearTimeout(timer);
+      cancelAnimationFrame(frame);
       observer.disconnect();
     };
   }, [isWorkspaceArea, language, page, t]);
@@ -1089,7 +1094,7 @@ function App() {
     }
 
     if (page === "privacy") {
-      return <PrivacyPage />;
+      return <PrivacyPage key={language} />;
     }
 
     if (page.startsWith("important-link-")) {
@@ -1278,27 +1283,18 @@ function TopNav({
     },
   }[language];
   const languages: Array<{ value: Language; label: string }> = [
-    { value: "fr", label: "FR - Francais" },
+    { value: "fr", label: "FR - Français" },
     { value: "en", label: "EN - English" },
-    { value: "pt", label: "PT - Portugues" },
+    { value: "pt", label: "PT - Português" },
   ];
 
   return (
     <header className="site-header">
       <div className="announcement-bar" aria-label="Annonce AK Fashion Plus">
         <div>
-          <span>{topNavCopy.announcement}</span>
-          <span>{topNavCopy.announcement}</span>
-          <span>{topNavCopy.announcement}</span>
-          <span>
-            Livraison disponible • Retrait en guichet en Angola • FR | EN | PT
-          </span>
-          <span>
-            Livraison disponible • Retrait en guichet en Angola • FR | EN | PT
-          </span>
-          <span>
-            Livraison disponible • Retrait en guichet en Angola • FR | EN | PT
-          </span>
+          {Array.from({ length: 6 }, (_, index) => (
+            <span key={index} data-no-translate aria-hidden={index !== 0}>{topNavCopy.announcement}</span>
+          ))}
         </div>
       </div>
       <div className="topbar">
@@ -1344,6 +1340,7 @@ function TopNav({
         </nav>
         <div className="top-actions">
           <label className="language-switcher">
+            <span className="language-short" data-no-translate aria-hidden="true">{language.toUpperCase()}</span>
             <span className="sr-only">Langue</span>
             <span
               aria-hidden="true"
@@ -1895,21 +1892,25 @@ function CheckoutPage({
       <div className="form-panel">
         <SectionTitle eyebrow="Paiement" title="Informations beneficiaire" />
         <div className="form-grid">
+          <label>Nom complet
           <input
             onChange={(event) => setBeneficiaryName(event.target.value)}
-            placeholder="Nom complet"
             value={beneficiaryName}
           />
+          </label>
+          <label>Telephone
           <input
             onChange={(event) => setBeneficiaryPhone(event.target.value)}
-            placeholder="Telephone"
             value={beneficiaryPhone}
           />
+          </label>
+          <label>Adresse de livraison
           <input
             onChange={(event) => setAddress(event.target.value)}
-            placeholder="Adresse de livraison"
             value={address}
           />
+          </label>
+          <label>Mode de livraison
           <select
             value={fulfillmentType}
             onChange={(event) =>
@@ -1919,6 +1920,8 @@ function CheckoutPage({
             <option value="delivery">Livraison a domicile</option>
             <option value="pickup">Retrait boutique</option>
           </select>
+          </label>
+          <label>Pays
           <select
             disabled={fulfillmentType !== "delivery" || resellToCompany}
             onChange={(event) => setShippingCountryCode(event.target.value)}
@@ -1933,6 +1936,7 @@ function CheckoutPage({
               <option value="AO">Aucun pays de livraison configure</option>
             ) : null}
           </select>
+          </label>
         </div>
         <label className="resale-option">
           <input
@@ -2366,13 +2370,13 @@ function AuthPage({
       <div className="auth-visual">
         <div className="auth-logo-mark">AK</div>
         <p className="eyebrow">AK Fashion Plus</p>
-        <h1>{isLogin ? "Connexion a votre compte" : "Creer un compte AK"}</h1>
+        <h1>{isLogin ? "Connexion à votre compte" : "Créer un compte AK"}</h1>
         <p>
           Achetez, louez, revendez et suivez vos commandes depuis un espace
           unique.
         </p>
         <div className="auth-benefits">
-          <span>Paiement securise</span>
+          <span>Paiement sécurisé</span>
           <span>Retrait en guichet</span>
           <span>Cartes cadeaux</span>
         </div>
@@ -2380,20 +2384,19 @@ function AuthPage({
       <form className="auth-form auth-card" onSubmit={submitAuth}>
         <div className="auth-form-head">
           <p className="eyebrow">{isLogin ? "Bienvenue" : "Inscription"}</p>
-          <h2>{isLogin ? "Accedez a votre espace" : "Ouvrez votre compte"}</h2>
+          <h2>{isLogin ? "Accédez à votre espace" : "Ouvrez votre compte"}</h2>
           <span>
             {isLogin
               ? "Utilisez les identifiants de votre compte AK Fashion Plus."
-              : "Creez un compte client pour acheter, louer et suivre vos commandes."}
+              : "Créez un compte client pour acheter, louer et suivre vos commandes."}
           </span>
         </div>
         {!isLogin && (
           <div className="auth-two-columns">
             <label>
-              Prenom
+              Prénom
               <input
                 onChange={(event) => setFirstName(event.target.value)}
-                placeholder="Alfredo"
                 value={firstName}
               />
             </label>
@@ -2401,7 +2404,6 @@ function AuthPage({
               Nom
               <input
                 onChange={(event) => setLastName(event.target.value)}
-                placeholder="Kavula"
                 value={lastName}
               />
             </label>
@@ -2417,8 +2419,8 @@ function AuthPage({
             value={email}
           />
         </label>
-        <label htmlFor={`auth-password-${mode}`}>{passwordCopy.label}</label>
-        <div className="auth-password-field">
+        <label data-no-translate htmlFor={`auth-password-${mode}`}>{passwordCopy.label}</label>
+        <div className="auth-password-field" data-no-translate>
           <input
             id={`auth-password-${mode}`}
             autoComplete={isLogin ? "current-password" : "new-password"}
@@ -2441,7 +2443,7 @@ function AuthPage({
         </div>
         {!isLogin && (
           <label>
-            Telephone
+            Téléphone
             <input
               onChange={(event) => setPhone(event.target.value)}
               placeholder="+244 912 345 678"
@@ -2454,16 +2456,16 @@ function AuthPage({
             ? "Verification..."
             : isLogin
               ? "Se connecter"
-              : "Creer mon compte"}
+              : "Créer mon compte"}
         </button>
         <div className="auth-secondary-actions">
           <button
             onClick={() => go(isLogin ? "register" : "login")}
             type="button"
           >
-            {isLogin ? "Creer un compte" : "J'ai deja un compte"}
+            {isLogin ? "Créer un compte" : "J’ai déjà un compte"}
           </button>
-          {isLogin && <button type="button" onClick={() => go("forgot-password")}>Mot de passe oublie ?</button>}
+          {isLogin && <button type="button" onClick={() => go("forgot-password")}>Mot de passe oublié ?</button>}
         </div>
         {(localMessage || authMessage) && (
           <p className={localMessage ? "notice error" : "notice"}>
@@ -2757,7 +2759,7 @@ function Footer({
   }, []);
 
   return (
-    <footer className="site-footer">
+    <footer className="site-footer" data-no-translate>
       <section className="footer-brand">
         <a
           className="brand footer-logo"
@@ -2814,7 +2816,7 @@ function Footer({
         <span>© {new Date().getFullYear()} AK Fashion Plus. {text("Tous droits réservés.")}</span>
         <nav className="footer-legal-links" aria-label={language === "pt" ? "Informações legais" : language === "en" ? "Legal information" : "Informations légales"}>
         <a href={pageToPath("terms")} onClick={(event) => handleNav(event, "terms", go)}>
-          Termes et conditions
+          {text("Termes et conditions")}
         </a>
         <a href={pageToPath("privacy")} onClick={(event) => handleNav(event, "privacy", go)} data-no-translate>
           {language === "pt" ? "Política de privacidade" : language === "en" ? "Privacy policy" : "Politique de confidentialité"}

@@ -4,11 +4,11 @@ type UserSidebarProps = {
 };
 
 const links = [
-  ["user-dashboard", "Apercu", "Vue d'ensemble"],
+  ["user-dashboard", "Aperçu", "Vue d'ensemble"],
   ["user-orders", "Commandes", "Suivi achats"],
   ["user-rentals", "Locations", "Articles loues"],
   ["user-gift-cards", "Cadeaux", "Cartes cadeaux"],
-  ["user-favorites", "Favoris", "Selection"],
+  ["user-favorites", "Favoris", "Sélection"],
   ["user-notifications", "Notifications", "Messages"],
   ["user-profile", "Profil", "Informations"],
 ];
@@ -28,6 +28,7 @@ export default function UserSidebar({ currentPage, go }: UserSidebarProps) {
         {links.map(([id, label, helper]) => (
           <button
             className={currentPage === id ? "active" : ""}
+            aria-current={currentPage === id ? "page" : undefined}
             key={id}
             onClick={() => go(id)}
             type="button"

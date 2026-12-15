@@ -355,15 +355,15 @@ function HeroBanner({
   const [manualPause, setManualPause] = useState(false);
   const paused = Boolean(reduceMotion) || manualPause;
   const copy = language === "pt" ? {
-    tag: "ESTILO. QUALIDADE. VOCE.", description: "Uma nova perspetiva sobre o seu estilo. Moda, aluguer e presentes, da Europa a Angola.", shop: "Explorar a loja", collection: "Ver a colecao", selection: "Em destaque", pause: "Pausar animacoes", play: "Retomar animacoes", band: ["Moda para cada momento", "Compra e aluguer", "Presentes com significado", "Europa e Angola"]
+    tag: "ESTILO. QUALIDADE. VOCÊ.", description: "Uma nova perspetiva sobre o seu estilo. Moda, aluguer e presentes, da Europa a Angola.", shop: "Explorar a loja", collection: "Ver a coleção", selection: "Em destaque", pause: "Pausar animações", play: "Retomar animações", band: ["Moda para cada momento", "Compra e aluguer", "Presentes com significado", "Europa e Angola"]
   } : language === "en" ? {
     tag: "STYLE. QUALITY. YOU.", description: "A fresh perspective on your style. Fashion, rentals and gifts, from Europe to Angola.", shop: "Explore the shop", collection: "View collection", selection: "In the spotlight", pause: "Pause animations", play: "Resume animations", band: ["Style for every moment", "Shop and rent", "Meaningful gifts", "Europe and Angola"]
   } : {
-    tag: "LE STYLE. LA QUALITE. VOUS.", description: "Une nouvelle perspective sur votre style. Mode, location et cadeaux, de l'Europe a l'Angola.", shop: "Explorer la boutique", collection: "Voir la collection", selection: "A la une", pause: "Mettre les animations en pause", play: "Reprendre les animations", band: ["Le style pour chaque instant", "Achat et location", "Des cadeaux qui comptent", "Europe et Angola"]
+    tag: "LE STYLE. LA QUALITÉ. VOUS.", description: "Une nouvelle perspective sur votre style. Mode, location et cadeaux, de l'Europe à l'Angola.", shop: "Explorer la boutique", collection: "Voir la collection", selection: "À la une", pause: "Mettre les animations en pause", play: "Reprendre les animations", band: ["Le style pour chaque instant", "Achat et location", "Des cadeaux qui comptent", "Europe et Angola"]
   };
 
   return (
-    <section className="home-editorial" data-paused={paused}>
+    <section className="home-editorial" data-paused={paused} data-no-translate>
     <div className="home-editorial-hero">
       <FashionScene paused={paused} />
       <motion.div

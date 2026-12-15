@@ -46,8 +46,13 @@
       [
         "@stripe/stripe-react-native",
         {
-          "merchantIdentifier": "merchant.com.akfashionplus.mobile",
           "enableGooglePay": true
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "KAVULA Fashion accède à vos photos pour vous permettre de choisir une photo de profil ou d’ajouter des photos d’un vêtement à votre proposition de seconde main."
         }
       ]
     ]

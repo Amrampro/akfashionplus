@@ -1,4 +1,5 @@
 import type { Language } from "../types";
+import { translatePublicDom } from "./publicDomTranslations";
 import enMessages from "../locales/en";
 import ptMessages from "../locales/pt";
 
@@ -545,67 +546,11 @@ const pt: TextMap = {
 Object.assign(en, {"Cadeaux offerts AK Fashion Plus":"AK Fashion Plus gifts","Cadeau offert AK Fashion Plus":"AK Fashion Plus gift","Cadeaux offerts":"Gifts offered","Cadeau offert":"Gift offered","Articles a offrir":"Gift items","Offrir un cadeau":"Offer a gift","offrir un cadeau":"offer a gift","Cadeau mis a jour.":"Gift updated.","Aucun cadeau trouve.":"No gifts found.","Aucun cadeau trouve":"No gifts found","Aucun cadeau disponible.":"No gifts available.","Aucun cadeau a traiter.":"No gifts to process.","Cadeaux a traiter":"Gifts to process","Traitement des cadeaux":"Gift processing","Traitement du cadeau":"Gift processing","Details du cadeau":"Gift details","Detail du cadeau":"Gift details","Retour aux cadeaux":"Back to gifts","Mes cadeaux offerts":"My gifts","Avec cadeau":"With gift","Sans cadeau":"Without gift","Cadeaux a recuperer":"Gifts to collect","Valeur des cadeaux":"Gift value","Synthese des cadeaux":"Gift summary","Cadeaux par guichet":"Gifts by counter"});
 Object.assign(pt, {"Cadeaux offerts AK Fashion Plus":"Presentes AK Fashion Plus","Cadeau offert AK Fashion Plus":"Presente AK Fashion Plus","Cadeaux offerts":"Presentes oferecidos","Cadeau offert":"Presente oferecido","Articles a offrir":"Artigos para oferecer","Offrir un cadeau":"Oferecer um presente","offrir un cadeau":"oferecer um presente","Cadeau mis a jour.":"Presente atualizado.","Aucun cadeau trouve.":"Nenhum presente encontrado.","Aucun cadeau trouve":"Nenhum presente encontrado","Aucun cadeau disponible.":"Nenhum presente disponivel.","Aucun cadeau a traiter.":"Nenhum presente para tratar.","Cadeaux a traiter":"Presentes para tratar","Traitement des cadeaux":"Tratamento dos presentes","Traitement du cadeau":"Tratamento do presente","Details du cadeau":"Detalhes do presente","Detail du cadeau":"Detalhes do presente","Retour aux cadeaux":"Voltar aos presentes","Mes cadeaux offerts":"Os meus presentes","Avec cadeau":"Com presente","Sans cadeau":"Sem presente","Cadeaux a recuperer":"Presentes para levantar","Valeur des cadeaux":"Valor dos presentes","Synthese des cadeaux":"Resumo dos presentes","Cadeaux par guichet":"Presentes por balcao"});
 
-const maps: Record<Exclude<Language, "fr">, TextMap> = { en, pt };
-en["Total des utilisateurs"] = "Total users";
-pt["Total des utilisateurs"] = "Total de utilizadores";
-
-const textTranslations = new WeakMap<Text, { original: string; rendered: string }>();
-const attrOriginals = new WeakMap<Element, Record<string, string>>();
-const translatableAttrs = ["placeholder", "aria-label", "title"] as const;
-
-function replacePreservingWhitespace(value: string, translated: string) {
-  const prefix = value.match(/^\s*/)?.[0] || "";
-  const suffix = value.match(/\s*$/)?.[0] || "";
-  return `${prefix}${translated}${suffix}`;
-}
-
-function translateValue(value: string, language: Language) {
-  if (language === "fr") return value;
-  const messages: TextMap = language === "en" ? enMessages : ptMessages;
-  return messages[value.trim()] || maps[language]?.[value.trim()] || value;
-}
+export const uiMessages = {
+  en: { ...en, ...enMessages, "Total des utilisateurs": "Total users" },
+  pt: { ...pt, ...ptMessages, "Total des utilisateurs": "Total de utilizadores" },
+};
 
 export function translateAdminDom(root: ParentNode, language: Language) {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      const parent = node.parentElement;
-      if (!parent || ["SCRIPT", "STYLE"].includes(parent.tagName)) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      return node.textContent?.trim()
-        ? NodeFilter.FILTER_ACCEPT
-        : NodeFilter.FILTER_REJECT;
-    },
-  });
-
-  const textNodes: Text[] = [];
-  while (walker.nextNode()) textNodes.push(walker.currentNode as Text);
-
-  textNodes.forEach((node) => {
-    const current = node.textContent || "";
-    const previous = textTranslations.get(node);
-    const original = previous && current === previous.rendered
-      ? previous.original
-      : current;
-    const translated = translateValue(original, language);
-    const nextText = replacePreservingWhitespace(original, translated);
-    textTranslations.set(node, { original, rendered: nextText });
-    if (current !== nextText) node.textContent = nextText;
-  });
-
-  root.querySelectorAll?.("*").forEach((element) => {
-    const originals = attrOriginals.get(element) || {};
-    translatableAttrs.forEach((attr) => {
-      const current = element.getAttribute(attr);
-      if (!current) return;
-      const original = originals[attr] || current;
-      originals[attr] = original;
-      const nextValue = replacePreservingWhitespace(
-        original,
-        translateValue(original, language),
-      );
-      if (current !== nextValue) element.setAttribute(attr, nextValue);
-    });
-    attrOriginals.set(element, originals);
-  });
+  translatePublicDom(root, language, language === "fr" ? {} : uiMessages[language]);
 }

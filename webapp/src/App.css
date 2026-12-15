@@ -240,6 +240,7 @@ nav a.active small {
   overflow: hidden;
 }
 
+.language-short { display: none; }
 .language-switcher select {
   border: 0;
   border-radius: 999px;
@@ -3812,6 +3813,9 @@ textarea:focus {
 }
 
 .user-sidebar nav {
+  background: transparent;
+  padding: 0;
+  border: none;
   display: grid;
   gap: 8px;
   justify-content: stretch;
@@ -3819,12 +3823,13 @@ textarea:focus {
 
 .user-sidebar nav button {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 3px;
   width: 100%;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
-  color: #d9d4c7;
+  color: #fff;
   padding: 12px 13px;
   text-align: left;
 }
@@ -3835,8 +3840,22 @@ textarea:focus {
 }
 
 .user-sidebar nav button small {
-  color: rgba(255, 255, 255, 0.55);
-  font-size: 11px;
+  color: #dbe3ff;
+  font-size: 13px;
+}
+
+.checkout-layout .form-grid > label, .user-account-main .profile-form-grid label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  color: #071846;
+  font-weight: 700;
+}
+.checkout-layout .form-grid :is(input, select), .user-account-main .profile-form-grid :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  color: #071846;
+  background: #fff;
 }
 
 .user-sidebar nav button:hover,
@@ -8418,8 +8437,23 @@ textarea:focus {
   .language-switcher {
     justify-self: start;
     max-width: 100%;
-    overflow-x: auto;
+    min-width: 0;
   }
+  .language-switcher .language-short {
+    display: block;
+    position: absolute;
+    left: 36px;
+    pointer-events: none;
+    color: #071846;
+    font-weight: 800;
+  }
+  .language-switcher select {
+    width: 88px;
+    color: transparent;
+    padding: 0;
+  }
+  .language-switcher option { color: #071846; }
+  .language-switcher:focus-within { outline: 2px solid #dcae21; }
 
   nav.open {
     grid-template-columns: 1fr;

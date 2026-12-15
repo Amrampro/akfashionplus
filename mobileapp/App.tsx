@@ -480,7 +480,6 @@ export default function App() {
       <KeyboardProvider>
       <StripeProvider
         publishableKey={appConfig.stripePublishableKey}
-        merchantIdentifier="merchant.com.akfashionplus.mobile"
         urlScheme="akfashionplus"
       >
         <LanguageProvider>

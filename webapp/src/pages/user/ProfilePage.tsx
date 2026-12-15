@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { get, put } from "../../services/api";
+import { useLanguage } from "../../hooks/useLanguage";
 
 type UserProfile = {
   id: number;
@@ -47,6 +48,7 @@ export default function ProfilePage({
   setSession: (session: ProfileSession) => void;
 }) {
   const [profile, setProfile] = useState<UserProfile>(defaultProfile);
+  const { setLanguage } = useLanguage();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
@@ -114,6 +116,7 @@ export default function ProfilePage({
       };
       localStorage.setItem("ak_auth_user", JSON.stringify(nextSession));
       setProfile(nextProfile);
+      setLanguage(nextProfile.preferred_language);
       setSession(nextSession);
       setMessage("Profil mis a jour.");
     } catch (requestError) {
