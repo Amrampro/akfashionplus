@@ -1,4 +1,5 @@
-import { transaction } from "../config/database.js";
+import { stockTransaction as transaction } from "../config/database.js";
+import { transitionStock } from "../services/inventory.service.js";
 import { ok } from "../utils/apiResponse.js";
 import * as Cashier from "../models/dashboard.model.js";
 
@@ -46,13 +47,22 @@ export async function completePickup(req, res) {
     }
 
     const branchId = order.branch_id || req.user.branch_id;
+    if (order.fulfillment_type !== "pickup" || !branchId) {
+      throw Object.assign(new Error("Invalid pickup"), { status: 409 });
+    }
+    if (order.status === "completed") return;
+    await transitionStock(connection, order, "completed", req.user.id);
+    const [[purchase]] = await connection.execute(
+      "SELECT 1 FROM order_items WHERE order_id = ? AND item_type = 'purchase' LIMIT 1",
+      [order.id],
+    );
 
     await Cashier.createPickupRecord(
       {
         order_id: order.id,
         branch_id: branchId,
         cashier_id: req.user.id,
-        pickup_type: "order_pickup",
+        pickup_type: purchase ? "purchase" : "rental",
         beneficiary_name:
           order.beneficiary_name || req.body.beneficiary_name || "Beneficiary",
         beneficiary_phone:

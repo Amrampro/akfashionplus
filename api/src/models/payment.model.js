@@ -1,4 +1,14 @@
-import { db, query, transaction } from "../config/database.js";
+import {
+  db,
+  query,
+  stockTransaction as transaction,
+} from "../config/database.js";
+import { stripe } from "../config/stripe.js";
+import { lockOrder, updateStatus } from "./order.model.js";
+import {
+  confirmReservations,
+  transitionStock,
+} from "../services/inventory.service.js";
 import { reference } from "../utils/reference.js";
 import { money } from "../utils/currency.js";
 
@@ -290,44 +300,208 @@ export async function recordStripeEvent(event) {
     );
     return true;
   } catch (error) {
-    if (error.code === "ER_DUP_ENTRY") return false;
+    if (error.code === "ER_DUP_ENTRY") {
+      const [row] = await query(
+        "SELECT status FROM stripe_webhook_events WHERE stripe_event_id = :id",
+        { id: event.id },
+      );
+      return row?.status !== "processed";
+    }
     throw error;
   }
 }
 
-export async function markStripePaymentSucceeded(paymentIntentId) {
-  await transaction(async (connection) => {
-    const [payments] = await connection.execute(
-      `SELECT id, order_id
-       FROM payments
-       WHERE stripe_payment_intent_id = ?
-       LIMIT 1
-       FOR UPDATE`,
-      [paymentIntentId],
-    );
-    const payment = payments[0] || null;
+export function awaitingPayment(order) {
+  return (
+    order.status === "pending_payment" &&
+    ["unpaid", "partially_paid", "failed"].includes(order.payment_status)
+  );
+}
 
-    await connection.execute(
-      `UPDATE payments
-       SET status = 'succeeded', succeeded_at = NOW()
-       WHERE stripe_payment_intent_id = ?`,
-      [paymentIntentId],
-    );
+function rejectPayment(message) {
+  throw Object.assign(new Error(message), { status: 409 });
+}
 
-    if (payment?.order_id) {
-      await completeOrderGiftCardReservations(payment.order_id, connection);
-      await connection.execute(
-        `UPDATE orders
-         SET payment_status = 'paid',
-           status = IF(status IN ('pending_payment', 'pending'), 'confirmed', status),
-           paid_at = COALESCE(paid_at, NOW()),
-           paid_total_eur = total_eur
-         WHERE id = ?`,
-        [payment.order_id],
+export async function validateOrderPayment(connection, orderId, userId, cents) {
+  const order = await lockOrder(orderId, connection);
+  if (!order || order.user_id !== userId || !awaitingPayment(order))
+    rejectPayment("Order unavailable");
+  const [[balances]] = await connection.execute(
+    `SELECT COALESCE(SUM(IF(method='gift_card' AND status='reserved',amount_eur,0)),0) AS reserved,
+      COUNT(IF(method='stripe' AND status IN ('pending','requires_action','succeeded'),1,NULL)) AS active
+      FROM payments WHERE order_id = ?`,
+    [orderId],
+  );
+  if (
+    balances.active ||
+    cents !== Math.round((order.total_eur - balances.reserved) * 100)
+  )
+    rejectPayment("Invalid or duplicate payment");
+  const [[expired]] = await connection.execute(
+    `SELECT 1 FROM stock_reservations r JOIN order_items i ON i.id = r.order_item_id
+     WHERE i.order_id = ? AND (r.expires_at <= NOW() OR r.status <> 'reserved') LIMIT 1`,
+    [orderId],
+  );
+  if (expired) rejectPayment("Reservation expired");
+}
+
+// Only close checkout when the provider can no longer collect the payment.
+// A network failure leaves the hold intact for the next reconciliation.
+async function closeStripeAttempt(connection, payment) {
+  if (!stripe) rejectPayment("Stripe unavailable");
+  const options = { timeout: 5000, maxNetworkRetries: 0 };
+  const sessionId = payment.stripe_checkout_session_id;
+  if (sessionId) {
+    const session = await stripe.checkout.sessions.retrieve(
+      sessionId,
+      {},
+      options,
+    );
+    if (session.payment_status === "paid") {
+      const intentId =
+        typeof session.payment_intent === "string"
+          ? session.payment_intent
+          : session.payment_intent?.id;
+      if (!intentId) rejectPayment("Missing payment reference");
+      return intentId;
+    }
+    if (session.status === "open")
+      await stripe.checkout.sessions.expire(sessionId, {}, options);
+    else if (session.status !== "expired")
+      rejectPayment("Stripe payment in progress or completed");
+  } else {
+    const intent = await stripe.paymentIntents.retrieve(
+      payment.stripe_payment_intent_id,
+      {},
+      options,
+    );
+    if (intent.status === "succeeded") return intent.id;
+    if (intent.status === "processing")
+      rejectPayment("Stripe payment in progress");
+    if (intent.status !== "canceled")
+      await stripe.paymentIntents.cancel(intent.id, {}, options);
+  }
+  await connection.execute(
+    "UPDATE payments SET status='cancelled' WHERE id=?",
+    [payment.id],
+  );
+}
+
+export async function cancelUnpaidOrder(
+  connection,
+  order,
+  message,
+  actor = null,
+  reconcile = false,
+) {
+  if (order.status === "cancelled") return;
+  if (!awaitingPayment(order))
+    rejectPayment("Order no longer awaiting payment");
+  const [attempts] = await connection.execute(
+    "SELECT * FROM payments WHERE order_id=? AND method='stripe' AND status IN ('pending','requires_action') FOR UPDATE",
+    [order.id],
+  );
+  for (const payment of attempts) {
+    const paidIntent = await closeStripeAttempt(connection, payment);
+    if (paidIntent) {
+      if (!reconcile) rejectPayment("Stripe payment completed");
+      return settleStripePayment(connection, order, payment, paidIntent);
+    }
+  }
+  await transitionStock(connection, order, "cancelled", actor);
+  await releaseOrderGiftCardReservations(order.id, message, connection);
+  await updateStatus(
+    order.id,
+    order.status,
+    "cancelled",
+    message,
+    actor,
+    connection,
+  );
+}
+
+export async function expireReservations() {
+  const orders = await query(
+    `SELECT DISTINCT i.order_id FROM stock_reservations r
+     JOIN order_items i ON i.id = r.order_item_id JOIN orders o ON o.id = i.order_id
+     WHERE r.status = 'reserved' AND r.expires_at <= NOW() AND o.status = 'pending_payment'
+     AND o.payment_status IN ('unpaid','partially_paid','failed') LIMIT 100`,
+  );
+  for (const { order_id } of orders) {
+    try {
+      await transaction(async (connection) => {
+        const order = await lockOrder(order_id, connection);
+        if (!order || !awaitingPayment(order)) return;
+        const [[due]] = await connection.execute(
+          `SELECT 1 FROM stock_reservations r JOIN order_items i ON i.id = r.order_item_id
+           WHERE i.order_id = ? AND r.status = 'reserved' AND r.expires_at <= NOW() LIMIT 1`,
+          [order.id],
+        );
+        if (due)
+          await cancelUnpaidOrder(
+            connection,
+            order,
+            "Reservation expired",
+            null,
+            true,
+          );
+      });
+    } catch (error) {
+      console.error(
+        "Reservation expiry deferred",
+        order_id,
+        error.code || error.status,
       );
     }
-  });
+  }
+}
 
+async function lockStripePayment(connection, intentId, sessionId = null) {
+  const field = sessionId
+    ? "stripe_checkout_session_id"
+    : "stripe_payment_intent_id";
+  const [[row]] = await connection.execute(
+    "SELECT id,order_id FROM payments WHERE " + field + " = ?",
+    [sessionId || intentId],
+  );
+  if (!row) return {};
+  const order = row.order_id ? await lockOrder(row.order_id, connection) : null;
+  const [[payment]] = await connection.execute(
+    "SELECT * FROM payments WHERE id=? FOR UPDATE",
+    [row.id],
+  );
+  return { order, payment };
+}
+
+async function settleStripePayment(
+  connection,
+  order,
+  payment,
+  paymentIntentId,
+) {
+  if (!payment || ["succeeded", "refunded"].includes(payment.status)) return;
+  await connection.execute(
+    "UPDATE payments SET status = 'succeeded', stripe_payment_intent_id = ?, succeeded_at = NOW(), failure_message = NULL WHERE id = ?",
+    [paymentIntentId, payment.id],
+  );
+  if (!order || !awaitingPayment(order)) return;
+  await completeOrderGiftCardReservations(order.id, connection);
+  await confirmReservations(connection, order.id);
+  await connection.execute(
+    `UPDATE orders SET payment_status = 'paid', status = 'confirmed',
+       paid_at = COALESCE(paid_at, NOW()), paid_total_eur = total_eur WHERE id = ?`,
+    [order.id],
+  );
+}
+
+export async function markStripePaymentSucceeded(paymentIntentId) {
+  await transaction(async (connection) => {
+    const { order, payment } = await lockStripePayment(
+      connection,
+      paymentIntentId,
+    );
+    await settleStripePayment(connection, order, payment, paymentIntentId);
+  });
   return activatePaidGiftCard(paymentIntentId);
 }
 
@@ -451,32 +625,28 @@ export async function attachStripePaymentIntentToCheckoutSession(
   );
 }
 
-export async function markStripePaymentFailed(paymentIntentId, message) {
-  return transaction(async (connection) => {
-    const [payments] = await connection.execute(
-      `SELECT id, order_id
-       FROM payments
-       WHERE stripe_payment_intent_id = ?
-       LIMIT 1
-       FOR UPDATE`,
-      [paymentIntentId],
+export async function markStripePaymentFailed(
+  paymentIntentId,
+  message,
+  sessionId = null,
+) {
+  await transaction(async (connection) => {
+    const { order, payment } = await lockStripePayment(
+      connection,
+      paymentIntentId,
+      sessionId,
     );
-    const payment = payments[0] || null;
-
+    if (
+      !payment ||
+      ["succeeded", "refunded", "cancelled", "failed"].includes(payment.status)
+    )
+      return;
     await connection.execute(
-      `UPDATE payments
-       SET status = 'failed', failure_message = ?
-       WHERE stripe_payment_intent_id = ?`,
-      [message, paymentIntentId],
+      "UPDATE payments SET status='failed', failure_message=? WHERE id=?",
+      [message, payment.id],
     );
-
-    if (payment?.order_id) {
-      await releaseOrderGiftCardReservations(
-        payment.order_id,
-        message || "Paiement Stripe echoue",
-        connection,
-      );
-    }
+    if (order && awaitingPayment(order))
+      await cancelUnpaidOrder(connection, order, message);
   });
 }
 

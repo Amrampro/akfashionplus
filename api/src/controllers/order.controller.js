@@ -1,4 +1,11 @@
-import { db, transaction } from "../config/database.js";
+import { db, stockTransaction as transaction } from "../config/database.js";
+import {
+  lockVariants,
+  reserveOrder,
+  confirmReservations,
+  transitionStock,
+  receiveReturn,
+} from "../services/inventory.service.js";
 import { created, fail, ok } from "../utils/apiResponse.js";
 import { money, toAoa } from "../utils/currency.js";
 import { hashToken, reference } from "../utils/reference.js";
@@ -238,14 +245,15 @@ async function applyGiftCardsToOrder({
   const paymentStatus =
     paid <= 0 ? "unpaid" : remaining <= 0 ? "paid" : "partially_paid";
   const committedPaid = requiresStripe ? 0 : paid;
+  if (paymentStatus === "paid") await confirmReservations(connection, orderId);
 
   await connection.execute(
     `UPDATE orders
-     SET payment_status = ?,
+     SET payment_status = ?, status = IF(? = 'paid', 'confirmed', status),
        paid_total_eur = ?,
        paid_at = CASE WHEN ? = 'paid' THEN COALESCE(paid_at, NOW()) ELSE paid_at END
      WHERE id = ?`,
-    [paymentStatus, committedPaid, paymentStatus, orderId],
+    [paymentStatus, paymentStatus, committedPaid, paymentStatus, orderId],
   );
 
   return {
@@ -264,44 +272,6 @@ export async function checkout(req, res) {
 
     if (!items.length) {
       throw Object.assign(new Error("Cart is empty"), { status: 422 });
-    }
-
-    for (const item of items) {
-      if (
-        Number(item.stock_quantity) - Number(item.reserved_quantity) <
-        Number(item.quantity)
-      ) {
-        throw Object.assign(new Error(`Insufficient stock for ${item.sku}`), {
-          status: 409,
-        });
-      }
-
-      if (item.item_type === "rental") {
-        if (!item.rental_start_date || !item.rental_end_date) {
-          throw Object.assign(
-            new Error(`Rental dates are required for ${item.sku}`),
-            {
-              status: 422,
-            },
-          );
-        }
-
-        const reserved = await Order.countRentalConflicts(
-          item.product_variant_id,
-          item.rental_start_date,
-          item.rental_end_date,
-          connection,
-        );
-
-        if (reserved + Number(item.quantity) > Number(item.stock_quantity)) {
-          throw Object.assign(
-            new Error(`Rental period is unavailable for ${item.sku}`),
-            {
-              status: 409,
-            },
-          );
-        }
-      }
     }
 
     const rate = await currentRate(connection);
@@ -379,10 +349,9 @@ export async function checkout(req, res) {
 
       if (req.body.resell_to_company && item.item_type === "purchase") {
         if (!req.body.beneficiary_name) {
-          throw Object.assign(
-            new Error("Beneficiary is required for a gift"),
-            { status: 422 },
-          );
+          throw Object.assign(new Error("Beneficiary is required for a gift"), {
+            status: 422,
+          });
         }
 
         await Order.createCompanyResale(
@@ -399,14 +368,9 @@ export async function checkout(req, res) {
           connection,
         );
       }
-
-      await Order.reserveVariantStock(
-        item.product_variant_id,
-        item.quantity,
-        connection,
-      );
     }
 
+    await reserveOrder(connection, orderResult.insertId);
     await Order.convertCart(cart.id, connection);
 
     return {
@@ -450,7 +414,7 @@ async function findCheckoutVariant(productId, variantId, connection) {
       AND (? IS NULL OR pv.id = ?)
       AND p.status = 'active'
       AND pv.status = 'active'
-    ORDER BY pv.stock_quantity DESC, pv.id ASC
+    ORDER BY (CAST(pv.stock_quantity AS SIGNED) - CAST(pv.reserved_quantity AS SIGNED)) DESC, pv.id ASC
     LIMIT 1`,
     [productId, selectedVariantId, selectedVariantId],
   );
@@ -467,7 +431,14 @@ export async function directCheckout(req, res) {
     for (const item of items) {
       const productId = Number(item.product_id || item.id);
       const variantId = Number(item.product_variant_id || item.variant_id || 0);
-      const quantity = Math.max(Number(item.quantity || 1), 1);
+      const quantity = Number(item.quantity ?? 1);
+      if (
+        !Number.isSafeInteger(quantity) ||
+        quantity <= 0 ||
+        quantity > 2147483647
+      ) {
+        throw Object.assign(new Error("Invalid quantity"), { status: 422 });
+      }
       const itemType = item.item_type === "rental" ? "rental" : "purchase";
       const variant = await findCheckoutVariant(
         productId,
@@ -509,17 +480,19 @@ export async function directCheckout(req, res) {
         );
       }
 
-      const rentalDays = Math.max(Number(item.rental_days || 1), 1);
-      const rentalPricePerDay = money(
-        item.rental_price_per_day_eur || variant.rental_price_per_day_eur,
-      );
-      const rentalDeposit = money(
-        item.rental_deposit_eur || variant.rental_deposit_eur || 0,
-      );
+      const rentalDays = Number(item.rental_days ?? 1);
+      if (
+        itemType === "rental" &&
+        (!Number.isSafeInteger(rentalDays) || rentalDays < 1)
+      ) {
+        throw Object.assign(new Error("Invalid rental duration"), {
+          status: 422,
+        });
+      }
+      const rentalPricePerDay = money(variant.rental_price_per_day_eur);
+      const rentalDeposit = money(variant.rental_deposit_eur || 0);
       const unitPrice = money(
-        itemType === "rental"
-          ? rentalPricePerDay
-          : item.unit_price_eur || item.price || variant.sale_price_eur,
+        itemType === "rental" ? rentalPricePerDay : variant.sale_price_eur,
       );
       checkoutItems.push({
         ...variant,
@@ -589,6 +562,7 @@ export async function directCheckout(req, res) {
       connection,
     );
 
+    await lockVariants(connection, checkoutItems);
     for (const item of checkoutItems) {
       const lineTotal = money(
         item.itemType === "rental"
@@ -629,10 +603,9 @@ export async function directCheckout(req, res) {
 
       if (req.body.resell_to_company && item.itemType === "purchase") {
         if (!req.body.beneficiary_name) {
-          throw Object.assign(
-            new Error("Beneficiary is required for a gift"),
-            { status: 422 },
-          );
+          throw Object.assign(new Error("Beneficiary is required for a gift"), {
+            status: 422,
+          });
         }
 
         await Order.createCompanyResale(
@@ -651,6 +624,7 @@ export async function directCheckout(req, res) {
       }
     }
 
+    await reserveOrder(connection, orderResult.insertId);
     const giftCardResult = await applyGiftCardsToOrder({
       connection,
       giftCardIds: req.body.gift_card_ids,
@@ -715,10 +689,11 @@ export async function cancelPendingOrderPayment(req, res) {
       throw Object.assign(new Error("Order not found"), { status: 404 });
     }
 
-    await Payment.releaseOrderGiftCardReservations(
-      lockedOrder.id,
-      "Paiement Stripe annule par le client",
+    await Payment.cancelUnpaidOrder(
       connection,
+      lockedOrder,
+      "Paiement Stripe annule par le client",
+      req.user.id,
     );
   });
 
@@ -759,6 +734,16 @@ export async function updateOrderStatus(req, res) {
       }
     }
 
+    if (order.status === req.body.status) return;
+    if (req.body.status === "cancelled" && Payment.awaitingPayment(order)) {
+      return Payment.cancelUnpaidOrder(
+        connection,
+        order,
+        req.body.notes || "Order cancelled",
+        req.user.id,
+      );
+    }
+    await transitionStock(connection, order, req.body.status, req.user.id);
     await Order.updateStatus(
       order.id,
       order.status,
@@ -773,12 +758,12 @@ export async function updateOrderStatus(req, res) {
 }
 
 export async function updateOrderAdmin(req, res) {
-  if (req.body.status && !orderStatuses.has(req.body.status)) {
+  if (req.body.status !== undefined && !orderStatuses.has(req.body.status)) {
     return fail(res, 422, "Invalid order status");
   }
 
   if (
-    req.body.payment_status &&
+    req.body.payment_status !== undefined &&
     !paymentStatuses.has(req.body.payment_status)
   ) {
     return fail(res, 422, "Invalid payment status");
@@ -792,7 +777,10 @@ export async function updateOrderAdmin(req, res) {
 
     const payload = {
       fulfillment_type: req.body.fulfillment_type,
-      branch_id: req.body.branch_id || null,
+      branch_id:
+        req.body.branch_id === undefined
+          ? undefined
+          : req.body.branch_id || null,
       beneficiary_name: req.body.beneficiary_name,
       beneficiary_phone: req.body.beneficiary_phone,
       shipping_name: req.body.shipping_name,
@@ -811,13 +799,67 @@ export async function updateOrderAdmin(req, res) {
       admin_notes: req.body.admin_notes,
     };
 
+    if (
+      Payment.awaitingPayment(order) &&
+      (payload.status === "cancelled" || payload.payment_status === "failed")
+    ) {
+      await Payment.cancelUnpaidOrder(
+        connection,
+        order,
+        req.body.status_notes || "Order cancelled",
+        req.user.id,
+      );
+      delete payload.status;
+      delete payload.payment_status;
+    } else {
+      if (
+        payload.payment_status &&
+        payload.payment_status !== order.payment_status
+      ) {
+        if (
+          Payment.awaitingPayment(order) &&
+          payload.payment_status === "paid"
+        ) {
+          const [[attempt]] = await connection.execute(
+            "SELECT id FROM payments WHERE order_id = ? AND method = 'stripe' AND status IN ('pending','requires_action') LIMIT 1",
+            [order.id],
+          );
+          if (attempt)
+            throw Object.assign(new Error("Stripe payment in progress"), {
+              status: 409,
+            });
+          await Payment.completeOrderGiftCardReservations(order.id, connection);
+          await confirmReservations(connection, order.id);
+          if (!payload.status || payload.status === "pending_payment")
+            payload.status = "confirmed";
+        } else if (
+          !["paid", "partially_refunded"].includes(order.payment_status) ||
+          !["partially_refunded", "refunded"].includes(payload.payment_status)
+        ) {
+          throw Object.assign(new Error("Invalid payment transition"), {
+            status: 409,
+          });
+        }
+      }
+      if (payload.status && payload.status !== order.status) {
+        await transitionStock(
+          connection,
+          {
+            ...order,
+            payment_status: payload.payment_status ?? order.payment_status,
+          },
+          payload.status,
+          req.user.id,
+        );
+      }
+    }
     await Order.updateOrderAdmin(order.id, payload, connection);
 
-    if (req.body.status && req.body.status !== order.status) {
+    if (payload.status && payload.status !== order.status) {
       await Order.insertStatusHistory(
         order.id,
         order.status,
-        req.body.status,
+        payload.status,
         req.body.status_notes || req.body.admin_notes || null,
         req.user.id,
         connection,
@@ -827,6 +869,16 @@ export async function updateOrderAdmin(req, res) {
 
   const updated = await Order.findOrderById(req.params.id, req.user);
   return ok(res, updated, "Order updated");
+}
+
+export async function returnOrderItem(req, res) {
+  await transaction(async (connection) => {
+    const order = await Order.lockOrder(req.params.id, connection);
+    if (!order)
+      throw Object.assign(new Error("Order not found"), { status: 404 });
+    await receiveReturn(connection, order.id, req.body, req.user.id);
+  });
+  return ok(res, null, "Return recorded");
 }
 
 export default {

@@ -1,4 +1,5 @@
 import { db, query } from "../config/database.js";
+import { dashboardStock } from "./inventory.model.js";
 
 const PERIOD_DAYS = {
   today: 0,
@@ -114,8 +115,7 @@ export async function getAdminDashboard(filters = {}) {
     salesVsRentals,
     topProducts,
     categoryPerformance,
-    inventorySummary,
-    criticalStock,
+    [inventorySummary, criticalStock],
     inventoryMovements,
     rentalSummary,
     upcomingRentals,
@@ -253,32 +253,7 @@ export async function getAdminDashboard(filters = {}) {
        LIMIT 10`,
       params,
     ),
-    query(
-      `SELECT
-        COUNT(*) AS variants,
-        COALESCE(SUM(stock_quantity), 0) AS stock_quantity,
-        COALESCE(SUM(reserved_quantity), 0) AS reserved_quantity,
-        SUM(CASE WHEN stock_quantity <= reserved_quantity THEN 1 ELSE 0 END) AS out_of_stock,
-        SUM(CASE WHEN stock_quantity - reserved_quantity BETWEEN 1 AND 3 THEN 1 ELSE 0 END) AS low_stock
-       FROM product_variants
-       WHERE status = 'active'`,
-    ),
-    query(
-      `SELECT
-        pv.id,
-        p.name_fr AS product_name,
-        pv.size,
-        pv.color_name,
-        pv.stock_quantity,
-        pv.reserved_quantity,
-        (pv.stock_quantity - pv.reserved_quantity) AS available_quantity
-       FROM product_variants pv
-       INNER JOIN products p ON p.id = pv.product_id
-       WHERE pv.status = 'active'
-         AND (pv.stock_quantity - pv.reserved_quantity) <= 3
-       ORDER BY available_quantity ASC, p.name_fr ASC
-       LIMIT 10`,
-    ),
+    dashboardStock(),
     query(
       `SELECT
         im.movement_type,
@@ -664,7 +639,8 @@ export async function getCashierDashboard(branchId) {
        FROM orders
        WHERE fulfillment_type = 'pickup'
          AND (:branch_id IS NULL OR branch_id = :branch_id)
-         AND status IN ('paid', 'ready_for_pickup')`,
+         AND payment_status = 'paid'
+         AND status IN ('confirmed','processing','ready_for_pickup')`,
       { branch_id: branchId || null },
     ),
     query(
@@ -693,7 +669,8 @@ export async function listPendingPickups(branchId, search = null) {
      FROM orders
      WHERE fulfillment_type = 'pickup'
        AND (:branch_id IS NULL OR branch_id = :branch_id)
-       AND status IN ('paid', 'ready_for_pickup')
+       AND payment_status = 'paid'
+       AND status IN ('confirmed','processing','ready_for_pickup')
        AND (:q IS NULL OR order_number LIKE :like OR beneficiary_name LIKE :like OR beneficiary_phone LIKE :like)
      ORDER BY created_at DESC`,
     {

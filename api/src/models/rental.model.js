@@ -126,6 +126,7 @@ export async function lockRentalOrderItem(orderItemId, connection) {
       oi.order_id,
       oi.item_type,
       oi.rental_status,
+      o.payment_status,
       o.branch_id
      FROM order_items oi
      INNER JOIN orders o ON o.id = oi.order_id
@@ -145,29 +146,6 @@ export async function assignOrderBranch(orderId, branchId, connection) {
   return result;
 }
 
-export async function isAvailable({
-  product_variant_id,
-  rental_start_date,
-  rental_end_date,
-  quantity,
-}) {
-  const rows = await query(
-    `SELECT pv.stock_quantity,
-      COALESCE(SUM(ar.quantity), 0) AS reserved
-     FROM product_variants pv
-     LEFT JOIN v_active_rentals ar
-       ON ar.product_variant_id = pv.id
-      AND NOT (ar.rental_end_date < :rental_start_date OR ar.rental_start_date > :rental_end_date)
-     WHERE pv.id = :product_variant_id
-     GROUP BY pv.id`,
-    { product_variant_id, rental_start_date, rental_end_date },
-  );
-  const row = rows[0];
-  return Boolean(
-    row && Number(row.stock_quantity) - Number(row.reserved || 0) >= quantity,
-  );
-}
-
 export async function updateRentalStatus(
   orderItemId,
   payload,
@@ -176,8 +154,8 @@ export async function updateRentalStatus(
   const [result] = await connection.execute(
     `UPDATE order_items
      SET rental_status = :status,
-      rental_picked_up_at = IF(:status = 'active', NOW(), rental_picked_up_at),
-      rental_returned_at = IF(:status IN ('returned', 'damaged', 'lost'), NOW(), rental_returned_at),
+      rental_picked_up_at = IF(:status = 'active', COALESCE(rental_picked_up_at, NOW()), rental_picked_up_at),
+      rental_returned_at = IF(:status IN ('returned', 'damaged', 'lost'), COALESCE(rental_returned_at, NOW()), rental_returned_at),
       rental_late_fee_eur = COALESCE(:late_fee, rental_late_fee_eur),
       rental_damage_fee_eur = COALESCE(:damage_fee, rental_damage_fee_eur),
       rental_return_notes = COALESCE(:notes, rental_return_notes)
@@ -187,4 +165,4 @@ export async function updateRentalStatus(
   return result;
 }
 
-export default { listRentals, isAvailable, updateRentalStatus };
+export default { listRentals, updateRentalStatus };

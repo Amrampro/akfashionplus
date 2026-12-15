@@ -46,7 +46,7 @@ const defaultVariantJoin = `
     WHERE pv.product_id = p.id
       AND pv.status = 'active'
     ORDER BY
-      (pv.stock_quantity - pv.reserved_quantity) DESC,
+      (CAST(pv.stock_quantity AS SIGNED) - CAST(pv.reserved_quantity AS SIGNED)) DESC,
       pv.id ASC
     LIMIT 1
   )
@@ -343,7 +343,7 @@ export async function createVariant(productId, payload, connection = db) {
       reserved_quantity,
       status
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
     [
       productId,
       payload.sku,
@@ -354,8 +354,6 @@ export async function createVariant(productId, payload, connection = db) {
       payload.sale_price_eur ?? null,
       payload.rental_price_per_day_eur ?? null,
       payload.rental_deposit_eur ?? null,
-      payload.stock_quantity ?? 0,
-      payload.reserved_quantity ?? 0,
       payload.status || "active",
     ],
   );
@@ -372,8 +370,6 @@ export async function updateVariant(variantId, payload) {
     "sale_price_eur",
     "rental_price_per_day_eur",
     "rental_deposit_eur",
-    "stock_quantity",
-    "reserved_quantity",
     "status",
   ];
   const data = Object.fromEntries(

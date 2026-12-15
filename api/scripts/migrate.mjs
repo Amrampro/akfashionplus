@@ -1,0 +1,103 @@
+import "dotenv/config";
+import { spawn } from "node:child_process";
+import { createWriteStream } from "node:fs";
+import { mkdir, readFile, rename, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { createGzip } from "node:zlib";
+import mysql from "mysql2/promise";
+
+// Only the cumulative commercial migration is managed here, never database.sql
+// or the historical patches. Bump this marker when appending the next block.
+const version = "commercial_007";
+const config = {
+  host: process.env.DB_HOST || "localhost",
+  port: Number(process.env.DB_PORT || 3306),
+  database: process.env.DB_NAME,
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD ?? "",
+};
+
+async function backup() {
+  // Outside the application tree: rsync --delete must never remove backups.
+  const dir = join(homedir(), ".akfashionplus", "backups");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `${version}-${Date.now()}.sql.gz`);
+  const partial = file + ".partial";
+  const dump = spawn(process.env.DB_DUMP_BIN || "mysqldump", [
+    "--no-defaults", "--protocol=TCP",
+    "--host=" + config.host, "--port=" + config.port, "--user=" + config.user,
+    "--single-transaction", "--quick", "--hex-blob", "--no-tablespaces",
+    "--routines", "--events", "--triggers", config.database,
+  ], {
+    env: { ...process.env, MYSQL_PWD: config.password },
+    stdio: ["ignore", "pipe", "inherit"],
+    windowsHide: true,
+  });
+
+  const completed = new Promise((resolve, reject) => {
+    dump.once("error", reject);
+    dump.once("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error("Database backup failed (exit " + code + ")"));
+    });
+  });
+  const gzip = createGzip();
+  const output = pipeline(
+    dump.stdout, gzip, createWriteStream(partial, { flags: "wx", mode: 0o600 }),
+  );
+  try {
+    await Promise.all([completed, output]);
+    if (!gzip.bytesWritten) throw new Error("Empty database backup");
+    await rename(partial, file);
+    console.log("Backup:", file);
+  } catch (error) {
+    dump.kill();
+    await Promise.allSettled([completed, output]);
+    await rm(partial, { force: true });
+    throw error;
+  }
+}
+
+async function applied(connection) {
+  const [rows] = await connection.execute(
+    "SELECT 1 FROM schema_migrations WHERE version = ?", [version],
+  );
+  return rows.length > 0;
+}
+
+async function migrate() {
+  if (!config.database || config.database.startsWith("-") || !config.user) {
+    throw new Error("Set DB_NAME and DB_USER before migrating");
+  }
+  const sql = await readFile(
+    new URL("../migrations/gestion-commerciale.sql", import.meta.url), "utf8",
+  );
+  const connection = await mysql.createConnection({ ...config, multipleStatements: true });
+  try {
+    const [[lock]] = await connection.query(
+      "SELECT GET_LOCK(SHA2(CONCAT(DATABASE(), ':akf-migrations'), 256), 0) AS acquired",
+    );
+    if (lock.acquired !== 1) throw new Error("Another migration is running");
+    const [journal] = await connection.query(
+      "SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'schema_migrations'",
+    );
+    if (journal.length && await applied(connection)) {
+      console.log("Already applied:", version);
+      return;
+    }
+    await backup();
+    await connection.query(sql);
+    if (!await applied(connection)) throw new Error("Missing migration marker");
+    console.log("Applied:", version);
+  } finally {
+    // Closing also releases the advisory lock and rolls back unfinished DML.
+    await connection.end();
+  }
+}
+
+migrate().catch((error) => {
+  console.error("Migration stopped:", error.code || error.message);
+  process.exitCode = 1;
+});

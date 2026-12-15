@@ -39,6 +39,23 @@ export const put = <T>(path: string, body?: unknown) =>
 export const del = <T>(path: string) =>
   apiRequest<T>(path, { method: "DELETE" });
 
+export async function downloadDocument(path: string, name: string) {
+  const token =
+    localStorage.getItem("ak_auth_token") || localStorage.getItem("ak_token");
+  const response = await fetch(appConfig.apiUrl + path, {
+    headers: { Authorization: "Bearer " + token },
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(body?.message || "Document unavailable", { cause: response.status });
+  }
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(await response.blob());
+  link.download = name;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
+
 export async function postForm<T>(path: string, body: FormData): Promise<T> {
   return formRequest<T>(path, "POST", body);
 }

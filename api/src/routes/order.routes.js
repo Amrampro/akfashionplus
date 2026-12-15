@@ -5,11 +5,15 @@ import {
   directCheckout,
   getOrder,
   listOrders,
+  returnOrderItem,
   updateOrderAdmin,
   updateOrderStatus,
 } from "../controllers/order.controller.js";
 import { requireAuth } from "../middlewares/auth.middleware.js";
-import { requireRole } from "../middlewares/role.middleware.js";
+import {
+  requireRole,
+  requireCommercialPermission,
+} from "../middlewares/role.middleware.js";
 
 const router = express.Router();
 
@@ -23,6 +27,13 @@ router.post(
   cancelPendingOrderPayment,
 );
 router.put("/:id/admin", requireAuth, requireRole("admin"), updateOrderAdmin);
+router.post(
+  "/:id/returns",
+  requireAuth,
+  requireRole("admin"),
+  requireCommercialPermission("stock.adjust"),
+  returnOrderItem,
+);
 router.put(
   "/:id/status",
   requireAuth,

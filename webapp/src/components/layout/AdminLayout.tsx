@@ -5,6 +5,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { Boxes, ChartNoAxesCombined, ClipboardCheck, History, ReceiptText, Truck, Wallet } from "lucide-react";
 import { LanguageContext } from "../../contexts/LanguageContext";
 import { get } from "../../services/api";
 import type { Language } from "../../types";
@@ -19,42 +20,73 @@ type AdminLayoutProps = {
   sessionEmail?: string;
 };
 
-const links = [
-  ["admin-dashboard", "admin.nav.dashboard", "admin.navHint.dashboard", "dashboard"],
-  ["admin-orders", "admin.nav.orders", "admin.navHint.orders", "orders"],
-  ["admin-products", "admin.nav.products", "admin.navHint.products", "products"],
-  ["admin-categories", "admin.nav.categories", "admin.navHint.categories", "categories"],
-  ["admin-rentals", "admin.nav.rentals", "admin.navHint.rentals", "rentals"],
-  ["admin-users", "admin.nav.users", "admin.navHint.users", "customers"],
-  ["admin-gift-cards", "admin.nav.giftCards", "admin.navHint.giftCards", "gift"],
-  ["admin-resales", "admin.nav.resales", "admin.navHint.resales", "resales"],
-  ["admin-second-hand-proposals", "admin.nav.secondHandProposals", "admin.navHint.secondHandProposals", "secondHandProposals"],
-  ["admin-payments", "admin.nav.payments", "admin.navHint.payments", "payments"],
-  ["admin-reviews", "admin.nav.reviews", "admin.navHint.reviews", "reviews"],
-  ["admin-branches", "admin.nav.branches", "admin.navHint.branches", "branches"],
-  ["admin-notifications", "admin.nav.notifications", "admin.navHint.notifications", "notifications"],
-  ["admin-important-links", "admin.nav.importantLinks", "admin.navHint.importantLinks", "importantLinks"],
-  ["admin-settings", "admin.nav.settings", "admin.navHint.settings", "settings"],
+const modules = [
+  {
+    title: "admin.module.overview",
+    links: [["admin-dashboard", "dashboard", "dashboard"]],
+  },
+  {
+    title: "admin.module.sales",
+    links: [
+      ["admin-orders", "orders", "orders"],
+      ["admin-rentals", "rentals", "rentals"],
+      ["admin-gift-cards", "giftCards", "gift"],
+      ["admin-resales", "resales", "resales"],
+      ["admin-payments", "payments", "payments"],
+    ],
+  },
+  {
+    title: "admin.module.catalog",
+    links: [
+      ["admin-products", "products", "products"],
+      ["admin-categories", "categories", "categories"],
+      ["admin-second-hand-proposals", "secondHandProposals", "secondHandProposals"],
+    ],
+  },
+  {
+    title: "admin.module.commercial",
+    links: [
+      ["admin-suppliers", "suppliers", "suppliers"],
+      ["admin-purchases", "purchases", "purchases"],
+    ],
+  },
+  {
+    title: "admin.module.inventory",
+    links: [
+      ["admin-stock", "inventory", "inventory"],
+      ["admin-adjustments", "adjustments", "adjustments"],
+      ["admin-inventory", "movements", "movements"],
+    ],
+  },
+  {
+    title: "admin.module.finance",
+    links: [
+      ["admin-finance", "finance", "finance"],
+      ["admin-expenses", "expenses", "expenses"],
+    ],
+  },
+  {
+    title: "admin.module.community",
+    links: [
+      ["admin-users", "users", "customers"],
+      ["admin-reviews", "reviews", "reviews"],
+      ["admin-notifications", "notifications", "notifications"],
+    ],
+  },
+  {
+    title: "admin.module.configuration",
+    links: [
+      ["admin-branches", "branches", "branches"],
+      ["admin-important-links", "importantLinks", "importantLinks"],
+      ["admin-settings", "settings", "settings"],
+    ],
+  },
 ] as const;
 
-const titles: Record<string, string> = {
-  "admin-dashboard": "admin.nav.dashboard",
-  "admin-orders": "admin.nav.orders",
-  "admin-products": "admin.nav.products",
-  "admin-categories": "admin.nav.categories",
-  "admin-rentals": "admin.nav.rentals",
-  "admin-users": "admin.nav.users",
-  "admin-gift-cards": "admin.nav.giftCards",
-  "admin-resales": "admin.nav.resales",
-  "admin-second-hand-proposals": "admin.nav.secondHandProposals",
-  "admin-payments": "admin.nav.payments",
-  "admin-reviews": "admin.nav.reviews",
-  "admin-branches": "admin.nav.branches",
-  "admin-notifications": "admin.nav.notifications",
-  "admin-important-links": "admin.nav.importantLinks",
-  "admin-settings": "admin.nav.settings",
-  "admin-profile": "admin.nav.profile",
-};
+const titles: Record<string, string> = { "admin-profile": "admin.nav.profile" };
+for (const group of modules) {
+  for (const [id, key] of group.links) titles[id] = `admin.nav.${key}`;
+}
 
 export default function AdminLayout({
   children,
@@ -154,27 +186,46 @@ export default function AdminLayout({
               <span />
             </button>
           </div>
-          <nav aria-label={text("admin.layout.navigation")} className="admin-nav">
-            {links.map(([id, labelKey, hintKey, icon]) => {
-              const label = text(labelKey);
-              return (
-              <button
-                aria-label={label}
-                className={page === id ? "active" : ""}
-                key={id}
-                onClick={() => {
-                  go(id);
-                  setSidebarOpen(false);
-                }}
-                title={label}
-                type="button"
-              >
-                <AdminNavIcon name={icon} />
-                <span className="admin-nav-label">{label}</span>
-                <small className="admin-nav-hint">{text(hintKey)}</small>
-              </button>
-            );
-            })}
+          <nav aria-label={text("admin.layout.navigation")} className="admin-nav" data-no-translate>
+            {modules.map(({ title, links }) => (
+              <div className="admin-nav-group" role="group" aria-label={text(title)} key={title}>
+                <div className="admin-nav-heading" aria-hidden="true">{text(title)}</div>
+                {links.map(([id, key, icon]) => (
+                  <button
+                    aria-current={page === id ? "page" : undefined}
+                    aria-label={text(titles[id])}
+                    className={page === id ? "active" : ""}
+                    key={id}
+                    onClick={() => {
+                      go(id);
+                      setSidebarOpen(false);
+                    }}
+                    title={text(titles[id])}
+                    type="button"
+                  >
+                    {icon === "finance" ? (
+                      <ChartNoAxesCombined className="admin-nav-icon" aria-hidden="true" />
+                    ) : icon === "expenses" ? (
+                      <Wallet className="admin-nav-icon" aria-hidden="true" />
+                    ) : icon === "adjustments" ? (
+                      <ClipboardCheck className="admin-nav-icon" aria-hidden="true" />
+                    ) : icon === "movements" ? (
+                      <History className="admin-nav-icon" aria-hidden="true" />
+                    ) : icon === "inventory" ? (
+                      <Boxes className="admin-nav-icon" aria-hidden="true" />
+                    ) : icon === "purchases" ? (
+                      <ReceiptText className="admin-nav-icon" aria-hidden="true" />
+                    ) : icon === "suppliers" ? (
+                      <Truck className="admin-nav-icon" aria-hidden="true" />
+                    ) : (
+                      <AdminNavIcon name={icon} />
+                    )}
+                    <span className="admin-nav-label">{text(titles[id])}</span>
+                    <small className="admin-nav-hint">{text(`admin.navHint.${key}`)}</small>
+                  </button>
+                ))}
+              </div>
+            ))}
           </nav>
         </div>
       </aside>

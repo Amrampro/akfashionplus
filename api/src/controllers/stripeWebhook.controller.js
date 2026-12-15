@@ -25,12 +25,32 @@ export async function handleStripeWebhook(req, res) {
 
   if (event.type === "payment_intent.succeeded") {
     await Webhook.markStripePaymentSucceeded(event.data.object.id);
-  } else if (event.type === "payment_intent.payment_failed") {
+  } else if (
+    event.type === "payment_intent.canceled" ||
+    (event.type === "payment_intent.payment_failed" &&
+      event.data.object.status === "canceled")
+  ) {
     await Webhook.markStripePaymentFailed(
       event.data.object.id,
       event.data.object.last_payment_error?.message || "Payment failed",
     );
-  } else if (event.type === "checkout.session.completed") {
+  } else if (
+    [
+      "checkout.session.expired",
+      "checkout.session.async_payment_failed",
+    ].includes(event.type)
+  ) {
+    await Webhook.markStripePaymentFailed(
+      null,
+      event.type,
+      event.data.object.id,
+    );
+  } else if (
+    [
+      "checkout.session.completed",
+      "checkout.session.async_payment_succeeded",
+    ].includes(event.type)
+  ) {
     const session = event.data.object;
     const paymentIntentId =
       typeof session.payment_intent === "string"
@@ -42,7 +62,8 @@ export async function handleStripeWebhook(req, res) {
         session.id,
         paymentIntentId,
       );
-      await Webhook.markStripePaymentSucceeded(paymentIntentId);
+      if (session.payment_status === "paid")
+        await Webhook.markStripePaymentSucceeded(paymentIntentId);
     }
   }
 

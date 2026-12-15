@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useContext, useEffect, useMemo, useState, type FormEvent } from "react";
+import { LanguageContext } from "../../contexts/LanguageContext";
 import AdminLayout from "../../components/layout/AdminLayout";
 import { del, get, post, postForm, put } from "../../services/api";
 
@@ -93,7 +94,6 @@ type ProductForm = {
   rental_deposit_eur: string;
   minimum_rental_days: string;
   maximum_rental_days: string;
-  initial_stock_quantity: string;
   featured: boolean;
   status: string;
 };
@@ -107,8 +107,6 @@ type VariantForm = {
   sale_price_eur: string;
   rental_price_per_day_eur: string;
   rental_deposit_eur: string;
-  stock_quantity: string;
-  reserved_quantity: string;
   status: string;
 };
 
@@ -137,7 +135,6 @@ const emptyProductForm: ProductForm = {
   rental_deposit_eur: "0",
   minimum_rental_days: "1",
   maximum_rental_days: "",
-  initial_stock_quantity: "1",
   featured: false,
   status: "active",
 };
@@ -151,8 +148,6 @@ const emptyVariantForm: VariantForm = {
   sale_price_eur: "",
   rental_price_per_day_eur: "",
   rental_deposit_eur: "",
-  stock_quantity: "0",
-  reserved_quantity: "0",
   status: "active",
 };
 
@@ -206,7 +201,6 @@ function productFormPayload(form: ProductForm) {
     rental_deposit_eur: Number(form.rental_deposit_eur || 0),
     minimum_rental_days: Number(form.minimum_rental_days || 1),
     maximum_rental_days: nullableNumber(form.maximum_rental_days),
-    initial_stock_quantity: Number(form.initial_stock_quantity || 1),
     featured: form.featured,
     status: form.status,
   };
@@ -222,8 +216,6 @@ function variantPayload(form: VariantForm) {
     sale_price_eur: nullableNumber(form.sale_price_eur),
     rental_price_per_day_eur: nullableNumber(form.rental_price_per_day_eur),
     rental_deposit_eur: nullableNumber(form.rental_deposit_eur),
-    stock_quantity: Number(form.stock_quantity || 0),
-    reserved_quantity: Number(form.reserved_quantity || 0),
     status: form.status,
   };
 }
@@ -345,12 +337,8 @@ export default function ProductsPage({
       draft: products.filter((product) => product.status === "draft").length,
       rental: products.filter((product) => boolValue(product.rental_enabled))
         .length,
-      stockManaged: selectedProduct?.variants.reduce(
-        (sum, variant) => sum + Number(variant.stock_quantity || 0),
-        0,
-      ),
     }),
-    [products, selectedProduct],
+    [products],
   );
 
   const sortedProducts = useMemo(
@@ -612,8 +600,6 @@ export default function ProductsPage({
       rental_deposit_eur: variant.rental_deposit_eur
         ? String(variant.rental_deposit_eur)
         : "",
-      stock_quantity: String(variant.stock_quantity || 0),
-      reserved_quantity: String(variant.reserved_quantity || 0),
       status: variant.status,
     });
   }
@@ -986,6 +972,7 @@ export default function ProductsPage({
                     </div>
 
                     <ProductFormFields
+                      variants={mode === "edit" ? selectedProduct?.variants : undefined}
                       categories={categories}
                       form={productForm}
                       imageForm={imageForm}
@@ -1128,7 +1115,24 @@ function PaginationControls({
   );
 }
 
+function StockReadout({ variants = [] }: { variants?: Variant[] }) {
+  const { t } = useContext(LanguageContext);
+  const physical = variants.reduce((n, v) => n + v.stock_quantity, 0);
+  const reserved = variants.reduce((n, v) => n + v.reserved_quantity, 0);
+  const available = variants.reduce(
+    (n, v) => n + Math.max(0, v.stock_quantity - v.reserved_quantity), 0,
+  );
+  return (
+    <small data-no-translate className="stock-readout">
+      <span>{t["inventory.physical"]}: <b>{physical}</b></span>
+      <span>{t["inventory.reserved"]}: <b>{reserved}</b></span>
+      <span>{t["inventory.available"]}: <b>{available}</b></span>
+    </small>
+  );
+}
+
 function ProductFormFields({
+  variants,
   categories,
   form,
   imageForm,
@@ -1137,6 +1141,7 @@ function ProductFormFields({
   onFileChange,
   onImageChange,
 }: {
+  variants?: Variant[];
   categories: Category[];
   form: ProductForm;
   imageForm: ImageForm;
@@ -1145,6 +1150,7 @@ function ProductFormFields({
   onFileChange: (file: File | null) => void;
   onImageChange: (form: ImageForm) => void;
 }) {
+  const { t } = useContext(LanguageContext);
   return (
     <div className="admin-product-form-grid">
       <label>
@@ -1245,8 +1251,8 @@ function ProductFormFields({
           value={form.description_pt}
         />
       </label>
-      <label>
-        Prix achat EUR
+      <label data-no-translate>
+        {t["inventory.salePrice"]}
         <input
           min="0"
           onChange={(event) => onChange("sale_price_eur", event.target.value)}
@@ -1301,17 +1307,9 @@ function ProductFormFields({
           value={form.maximum_rental_days}
         />
       </label>
-      <label>
-        Stock initial
-        <input
-          min="0"
-          onChange={(event) =>
-            onChange("initial_stock_quantity", event.target.value)
-          }
-          type="number"
-          value={form.initial_stock_quantity}
-        />
-      </label>
+      <div className="wide">
+        <StockReadout variants={variants} />
+      </div>
       <div className="admin-product-checks wide">
         <label>
           <input
@@ -1437,6 +1435,7 @@ function ProductManagement({
   variantForm: VariantForm;
   variantId: number | null;
 }) {
+  const { t } = useContext(LanguageContext);
   return (
     <div className="admin-product-subpanels">
       <section>
@@ -1467,31 +1466,18 @@ function ProductManagement({
             type="color"
             value={variantForm.color_hex}
           />
-          <input
-            onChange={(event) =>
-              onVariantChange("stock_quantity", event.target.value)
-            }
-            placeholder="Stock"
-            type="number"
-            value={variantForm.stock_quantity}
-          />
-          <input
-            onChange={(event) =>
-              onVariantChange("reserved_quantity", event.target.value)
-            }
-            placeholder="Reserve"
-            type="number"
-            value={variantForm.reserved_quantity}
-          />
-          <input
-            onChange={(event) =>
-              onVariantChange("sale_price_eur", event.target.value)
-            }
-            placeholder="Prix achat"
-            step="0.01"
-            type="number"
-            value={variantForm.sale_price_eur}
-          />
+          <label data-no-translate>
+            {t["inventory.salePrice"]}
+            <input
+              min="0"
+              onChange={(event) =>
+                onVariantChange("sale_price_eur", event.target.value)
+              }
+              step="0.01"
+              type="number"
+              value={variantForm.sale_price_eur}
+            />
+          </label>
           <input
             onChange={(event) =>
               onVariantChange("rental_price_per_day_eur", event.target.value)
@@ -1522,9 +1508,9 @@ function ProductManagement({
               <div>
                 <strong>{variant.sku}</strong>
                 <small>
-                  {variant.size || "-"} / {variant.color_name || "-"} / stock{" "}
-                  {variant.stock_quantity}
+                  {variant.size || "-"} / {variant.color_name || "-"}
                 </small>
+                <StockReadout variants={[variant]} />
               </div>
               <b>{variant.status}</b>
               <button onClick={() => onEditVariant(variant)} type="button">

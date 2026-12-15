@@ -434,7 +434,7 @@ export default function ProductDetailsPage({
             </button>
             <button
               className="gold"
-              disabled={!rentalAvailable || !stockAvailable}
+              disabled={!rentalAvailable || (selectedVariant != null && selectedVariant.stock_quantity < 1)}
               onClick={() =>
                 onAddToCart(toCartProduct(product, selectedVariant), "rental")
               }

@@ -17,6 +17,7 @@ export async function lockCheckoutItems(cartId, connection = db) {
       COALESCE(pv.rental_price_per_day_eur, p.rental_price_per_day_eur) AS rental_price_per_day_eur,
       COALESCE(pv.rental_deposit_eur, p.rental_deposit_eur) AS rental_deposit_eur
      FROM cart_items ci
+     INNER JOIN carts c ON c.id = ci.cart_id AND c.status = 'active'
      INNER JOIN product_variants pv ON pv.id = ci.product_variant_id
      INNER JOIN products p ON p.id = pv.product_id
      WHERE ci.cart_id = ?
@@ -24,22 +25,6 @@ export async function lockCheckoutItems(cartId, connection = db) {
     [cartId],
   );
   return rows;
-}
-
-export async function countRentalConflicts(
-  productVariantId,
-  rentalStartDate,
-  rentalEndDate,
-  connection = db,
-) {
-  const [rows] = await connection.execute(
-    `SELECT COALESCE(SUM(quantity), 0) AS reserved
-     FROM v_active_rentals
-     WHERE product_variant_id = ?
-       AND NOT (rental_end_date < ? OR rental_start_date > ?)`,
-    [productVariantId, rentalStartDate, rentalEndDate],
-  );
-  return Number(rows[0]?.reserved || 0);
 }
 
 export async function createOrder(payload, connection = db) {
@@ -70,7 +55,7 @@ export async function createOrder(payload, connection = db) {
       status,
       customer_notes
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending', ?)`,
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unpaid', 'pending_payment', ?)`,
     [
       payload.order_number,
       payload.user_id,
@@ -172,20 +157,6 @@ export async function createCompanyResale(payload, connection = db) {
       payload.beneficiary_name,
       payload.beneficiary_phone,
     ],
-  );
-  return result;
-}
-
-export async function reserveVariantStock(
-  productVariantId,
-  quantity,
-  connection = db,
-) {
-  const [result] = await connection.execute(
-    `UPDATE product_variants
-     SET reserved_quantity = reserved_quantity + ?
-     WHERE id = ?`,
-    [quantity, productVariantId],
   );
   return result;
 }
@@ -359,6 +330,7 @@ export async function listOrderItems(orderId) {
   return query(
     `SELECT
       oi.*,
+      (SELECT SUM(a.returned_quantity) FROM sale_cost_allocations a WHERE a.order_item_id = oi.id) AS returned_quantity,
       cr.id AS resale_id,
       cr.amount_eur AS resale_amount_eur,
       cr.exchange_rate_eur_to_aoa AS resale_exchange_rate_eur_to_aoa,
@@ -501,9 +473,7 @@ export async function updateOrderAdmin(orderId, payload, connection = db) {
     "admin_notes",
   ];
 
-  const entries = fields.filter((field) =>
-    Object.prototype.hasOwnProperty.call(payload, field),
-  );
+  const entries = fields.filter((field) => payload[field] !== undefined);
 
   if (!entries.length) return null;
 
@@ -533,11 +503,9 @@ export async function updateOrderAdmin(orderId, payload, connection = db) {
 
 export default {
   lockCheckoutItems,
-  countRentalConflicts,
   createOrder,
   createOrderItem,
   createCompanyResale,
-  reserveVariantStock,
   convertCart,
   listOrders,
   findOrderById,

@@ -1,5 +1,9 @@
 import { fail, ok } from "../utils/apiResponse.js";
-import { transaction } from "../config/database.js";
+import { stockTransaction as transaction } from "../config/database.js";
+import {
+  transitionRental,
+  rentalAvailable,
+} from "../services/inventory.service.js";
 import * as Rental from "../models/rental.model.js";
 
 const rentalStatuses = new Set([
@@ -31,7 +35,7 @@ export async function checkAvailability(req, res) {
     return fail(res, 422, "Variant and rental dates are required");
   }
 
-  const available = await Rental.isAvailable({
+  const available = await rentalAvailable({
     product_variant_id,
     rental_start_date,
     rental_end_date,
@@ -82,6 +86,7 @@ export async function updateRentalStatus(req, res) {
       }
     }
 
+    await transitionRental(connection, rental, req.body.status, req.user.id);
     await Rental.updateRentalStatus(
       req.params.orderItemId,
       {

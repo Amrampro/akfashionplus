@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useContext, useEffect, useMemo, useState, type FormEvent } from "react";
+import { LanguageContext } from "../../contexts/LanguageContext";
 import AdminLayout from "../../components/layout/AdminLayout";
-import { get, put } from "../../services/api";
+import { get, post, put } from "../../services/api";
 import { downloadReceipt } from "../../utils/receipts";
 
 type AdminOrdersPageProps = {
@@ -49,6 +50,7 @@ type OrderItem = {
   size: string | null;
   color: string | null;
   quantity: number;
+  returned_quantity: number | string | null;
   unit_price_eur: number;
   line_total_eur: number;
   rental_start_date: string | null;
@@ -612,6 +614,7 @@ export default function OrdersPage({
                 <p className="admin-loading">Chargement du detail...</p>
               )}
               {selectedOrder && form && (
+              <>
               <form onSubmit={saveOrder}>
                 <div className="admin-panel-head">
                   <div>
@@ -864,8 +867,18 @@ export default function OrdersPage({
                   {saving ? "Enregistrement..." : "Enregistrer la commande"}
                 </button>
 
-                <OrderDetailsPanels order={selectedOrder} />
               </form>
+              <OrderDetailsPanels
+                order={selectedOrder}
+                onReturn={(id, total) => setSelectedOrder(current =>
+                  current?.id === selectedOrder.id ? {
+                    ...current,
+                    items: current.items.map(item => item.id === id
+                      ? { ...item, returned_quantity: total } : item),
+                  } : current
+                )}
+              />
+              </>
             )}
             </section>
           </div>
@@ -926,7 +939,66 @@ function PaginationControls({
   );
 }
 
-function OrderDetailsPanels({ order }: { order: OrderDetails }) {
+type ReturnHandler = (itemId: number, total: number) => void;
+
+function StockReturn({ orderId, item, onReturn }: {
+  orderId: number;
+  item: OrderItem;
+  onReturn: ReturnHandler;
+}) {
+  const { t } = useContext(LanguageContext);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const returned = Number(item.returned_quantity);
+  const available = item.quantity - returned;
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    const fields = new FormData(event.currentTarget);
+    const quantity = Number(fields.get("quantity"));
+    setBusy(true);
+    setError(false);
+    try {
+      await post(`/orders/${orderId}/returns`, {
+        order_item_id: item.id,
+        expected_returned: returned,
+        quantity,
+        reason: fields.get("reason"),
+      });
+      onReturn(item.id, returned + quantity);
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="order-stock-return" data-no-translate="">
+      <small aria-live="polite">{t["order.restocked"]} : {returned} / {item.quantity}</small>
+      {available > 0 && (
+        <details key={returned}>
+          <summary>{t["order.intactReturn"]}</summary>
+          <form onSubmit={submit}>
+            <label>
+              {t["order.returnQuantity"]}
+              <input name="quantity" type="number" defaultValue={1} min={1} max={available} required />
+            </label>
+            <label>
+              {t["order.returnReason"]}
+              <input name="reason" maxLength={500} required pattern=".*\S.*" />
+            </label>
+            <button type="submit" disabled={busy}>{t["order.restock"]}</button>
+            {error && <span role="alert">{t["order.returnError"]}</span>}
+          </form>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function OrderDetailsPanels({ order, onReturn }: { order: OrderDetails; onReturn: ReturnHandler }) {
   return (
     <div className="admin-order-subpanels">
       <section>
@@ -958,6 +1030,9 @@ function OrderDetailsPanels({ order }: { order: OrderDetails }) {
               )}
             </div>
             <b>{eur(item.line_total_eur)}</b>
+            {item.item_type === "purchase" && item.returned_quantity != null && (
+              <StockReturn orderId={order.id} item={item} onReturn={onReturn} />
+            )}
           </article>
         ))}
       </section>

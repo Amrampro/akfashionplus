@@ -76,8 +76,8 @@ export async function lockResale(resaleId, connection = db) {
   return rows[0] || null;
 }
 
-export async function updateResaleStatus(resaleId, payload) {
-  return query(
+export async function updateResaleStatus(resaleId, payload, connection = db) {
+  return connection.execute(
     `UPDATE company_resales
      SET status = :status,
       notes = COALESCE(:notes, notes),

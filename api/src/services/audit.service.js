@@ -1,4 +1,4 @@
-import { query } from "../config/database.js";
+import { db } from "../config/database.js";
 
 export async function writeAudit({
   userId = null,
@@ -8,8 +8,8 @@ export async function writeAudit({
   oldData = null,
   newData = null,
   ip = null,
-}) {
-  return query(
+}, connection = db) {
+  const [result] = await connection.execute(
     `INSERT INTO audit_logs (
       user_id,
       action,
@@ -38,6 +38,7 @@ export async function writeAudit({
       ip,
     },
   );
+  return result;
 }
 
 export default { writeAudit };

@@ -48,8 +48,6 @@ function defaultVariantFromProduct(body) {
     sale_price_eur: body.sale_price_eur ?? null,
     rental_price_per_day_eur: body.rental_price_per_day_eur ?? null,
     rental_deposit_eur: body.rental_deposit_eur ?? 0,
-    stock_quantity: Number(body.initial_stock_quantity ?? 1),
-    reserved_quantity: 0,
     status: "active",
   };
 }
@@ -192,7 +190,25 @@ export async function getAdminProduct(req, res) {
   });
 }
 
+function includesStock(body) {
+  const rows = [body, ...(Array.isArray(body?.variants) ? body.variants : [])];
+  return rows.some((row) =>
+    ["initial_stock_quantity", "stock_quantity", "reserved_quantity"].some(
+      (field) => row && Object.hasOwn(row, field),
+    ),
+  );
+}
+
+function readOnlyStock(req, res) {
+  return fail(res, 422, {
+    fr: "Les quantités ne sont pas modifiables depuis le catalogue.",
+    pt: "Não é possível alterar as quantidades no catálogo.",
+    en: "Stock quantities cannot be edited in the catalogue.",
+  }[requestLanguage(req)]);
+}
+
 export async function createProduct(req, res) {
+  if (includesStock(req.body)) return readOnlyStock(req, res);
   const validationError = validateProduct(req.body);
   if (validationError) return fail(res, 422, validationError);
 
@@ -227,6 +243,7 @@ export async function createProduct(req, res) {
 }
 
 export async function updateProduct(req, res) {
+  if (includesStock(req.body)) return readOnlyStock(req, res);
   const allowed = [
     "category_id",
     "sku",
@@ -289,16 +306,32 @@ export async function deleteProduct(req, res) {
     );
   }
 
-  await Product.deleteProduct(req.params.id);
+  try {
+    await Product.deleteProduct(req.params.id);
+  } catch (error) {
+    // Lots and supplier invoices protect their variants from cascade deletion.
+    if (error.code !== "ER_ROW_IS_REFERENCED_2") throw error;
+    return fail(
+      res,
+      409,
+      {
+        en: "This product has a history. Archive it instead of deleting it.",
+        fr: "Ce produit est lié à un historique. Archivez-le plutôt que de le supprimer.",
+      }[req.user.preferred_language] ??
+        "Este produto tem histórico. Arquive-o em vez de o eliminar.",
+    );
+  }
   return ok(res, null, "Product deleted");
 }
 
 export async function createVariant(req, res) {
+  if (includesStock(req.body)) return readOnlyStock(req, res);
   const result = await Product.createVariant(req.params.productId, req.body);
   return created(res, { id: result.insertId }, "Variant created");
 }
 
 export async function updateVariant(req, res) {
+  if (includesStock(req.body)) return readOnlyStock(req, res);
   await Product.updateVariant(req.params.variantId, req.body);
   return ok(res, null, "Variant updated");
 }

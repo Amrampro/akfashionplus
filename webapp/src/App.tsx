@@ -28,6 +28,12 @@ import UserProfilePage from "./pages/user/ProfilePage";
 import UserRentalsPage from "./pages/user/RentalsPage";
 import AdminDashboardPage from "./pages/admin/AdminDashboardPage";
 import AdminBranchesPage from "./pages/admin/BranchesPage";
+import SuppliersPage from "./pages/admin/SuppliersPage";
+import PurchasesPage from "./pages/admin/PurchasesPage";
+import InventoryPage from "./pages/admin/InventoryPage";
+import ExpensesPage from "./pages/admin/ExpensesPage";
+import FinancePage from "./pages/admin/FinancePage";
+import StockActivityPage from "./pages/admin/StockActivityPage";
 import AdminCategoriesPage from "./pages/admin/CategoriesPage";
 import AdminGiftCardsPage from "./pages/admin/GiftCardsPage";
 import AdminNotificationsPage from "./pages/admin/NotificationsPage";
@@ -183,6 +189,12 @@ const routes: Record<string, string> = {
   "admin-important-links": "/admin/important-links",
   "admin-cashiers": "/admin/cashiers",
   "admin-branches": "/admin/branches",
+  "admin-suppliers": "/admin/suppliers",
+  "admin-purchases": "/admin/purchases",
+  "admin-expenses": "/admin/expenses",
+  "admin-finance": "/admin/finance",
+  "admin-stock": "/admin/stock",
+  "admin-adjustments": "/admin/stock/adjustments",
   "admin-gift-cards": "/admin/gift-cards",
   "admin-profile": "/admin/profile",
   "admin-settings": "/admin/settings",
@@ -1005,6 +1017,79 @@ function App() {
         );
       }
 
+      if (page === "admin-adjustments" || page === "admin-inventory") {
+        return (
+          <StockActivityPage
+            key={page}
+            go={go}
+            logout={logout}
+            page={page}
+            sessionEmail={session?.email}
+            sessionName={session?.name}
+          />
+        );
+      }
+
+      if (page === "admin-stock") {
+        return (
+          <InventoryPage
+            go={go}
+            logout={logout}
+            page={page}
+            sessionEmail={session?.email}
+            sessionName={session?.name}
+          />
+        );
+      }
+
+      if (page === "admin-finance") {
+        return (
+          <FinancePage
+            go={go}
+            logout={logout}
+            page={page}
+            sessionEmail={session?.email}
+            sessionName={session?.name}
+          />
+        );
+      }
+
+      if (page === "admin-expenses") {
+        return (
+          <ExpensesPage
+            go={go}
+            logout={logout}
+            page={page}
+            sessionEmail={session?.email}
+            sessionName={session?.name}
+          />
+        );
+      }
+
+      if (page === "admin-purchases") {
+        return (
+          <PurchasesPage
+            go={go}
+            logout={logout}
+            page={page}
+            sessionEmail={session?.email}
+            sessionName={session?.name}
+          />
+        );
+      }
+
+      if (page === "admin-suppliers") {
+        return (
+          <SuppliersPage
+            go={go}
+            logout={logout}
+            page={page}
+            sessionEmail={session?.email}
+            sessionName={session?.name}
+          />
+        );
+      }
+
       if (page === "admin-branches") {
         return (
           <AdminBranchesPage
@@ -1405,9 +1490,38 @@ function CartChoiceModal({
   const [mode, setMode] = useState<"purchase" | "rental">("rental");
   const [rentalDays, setRentalDays] = useState(3);
   const [startDate, setStartDate] = useState(todayInputValue());
+  const { t } = useLanguage();
+  const [checking, setChecking] = useState(false);
+  const [availabilityError, setAvailabilityError] = useState("");
   const rentalPrice = Number(product.rentPrice || 0);
   const deposit = Number(product.rentalDeposit || 0);
   const rentalTotal = rentalPrice * rentalDays + deposit;
+  const validRental = startDate >= todayInputValue() && Number.isSafeInteger(rentalDays) && rentalDays > 0;
+
+  async function addItem() {
+    if (checking) return;
+    if (mode === "purchase") return onAddPurchase();
+    if (!validRental) return;
+    if (!product.variantId) return onAddRental(rentalDays, startDate);
+    setChecking(true);
+    setAvailabilityError("");
+    try {
+      const params = new URLSearchParams({
+        product_variant_id: String(product.variantId),
+        rental_start_date: startDate,
+        rental_end_date: addDaysInputValue(startDate, rentalDays),
+      });
+      const response = await fetch(`${API_URL}/rentals/availability?${params}`);
+      if (!response.ok) throw new Error();
+      const result = await response.json();
+      if (result.data?.available) onAddRental(rentalDays, startDate);
+      else setAvailabilityError("order.unavailable");
+    } catch {
+      setAvailabilityError("order.checkFailed");
+    } finally {
+      setChecking(false);
+    }
+  }
 
   return (
     <div className="cart-choice-backdrop" role="presentation">
@@ -1418,6 +1532,7 @@ function CartChoiceModal({
         <button
           aria-label="Fermer"
           className="cart-choice-close"
+          disabled={checking}
           onClick={onClose}
           type="button"
         >
@@ -1432,6 +1547,7 @@ function CartChoiceModal({
 
         <div className="cart-choice-tabs">
           <button
+            disabled={checking}
             className={mode === "purchase" ? "active" : ""}
             onClick={() => setMode("purchase")}
             type="button"
@@ -1440,6 +1556,7 @@ function CartChoiceModal({
             <strong>{eur(product.price)}</strong>
           </button>
           <button
+            disabled={checking}
             className={mode === "rental" ? "active" : ""}
             onClick={() => setMode("rental")}
             type="button"
@@ -1450,11 +1567,12 @@ function CartChoiceModal({
         </div>
 
         {mode === "rental" && (
-          <div className="rental-config">
+          <div className="rental-config" onChange={() => setAvailabilityError("")}>
             <label>
               Date de debut
               <input
                 min={todayInputValue()}
+                disabled={checking}
                 onChange={(event) => setStartDate(event.target.value)}
                 type="date"
                 value={startDate}
@@ -1464,6 +1582,7 @@ function CartChoiceModal({
               Nombre de jours
               <input
                 min="1"
+                disabled={checking}
                 onChange={(event) =>
                   setRentalDays(Math.max(Number(event.target.value || 1), 1))
                 }
@@ -1474,24 +1593,22 @@ function CartChoiceModal({
             <div className="rental-total-box">
               <span>
                 {rentalDays} jour(s) - retour le{" "}
-                {addDaysInputValue(startDate, rentalDays)}
+                {validRental ? addDaysInputValue(startDate, rentalDays) : "-"}
               </span>
               <strong>{eur(rentalTotal)}</strong>
               {deposit > 0 && <small>Depot inclus : {eur(deposit)}</small>}
             </div>
+            {availabilityError && <p role="alert" data-no-translate="">{t[availabilityError]}</p>}
           </div>
         )}
 
         <div className="cart-choice-actions">
-          <button className="ghost" onClick={onClose} type="button">
+          <button className="ghost" disabled={checking} onClick={onClose} type="button">
             Annuler
           </button>
           <button
-            onClick={() =>
-              mode === "purchase"
-                ? onAddPurchase()
-                : onAddRental(rentalDays, startDate)
-            }
+            disabled={checking || (mode === "rental" && !validRental)}
+            onClick={addItem}
             type="button"
           >
             Ajouter {mode === "purchase" ? "a l'achat" : "en location"}
@@ -1865,6 +1982,8 @@ function CheckoutPage({
           "ak_pending_order",
           JSON.stringify({
             message: "Paiement Stripe en attente de confirmation.",
+            order_id: order.id,
+            session_id: paymentPayload.data.checkout_session_id,
             order_number: order.order_number,
             total_eur: order.total_eur || grandTotal,
           }),
@@ -2273,6 +2392,22 @@ function OrderFailurePage({ go }: { go: (page: string) => void }) {
   const cancelledStripeSession = new URLSearchParams(
     window.location.search,
   ).get("session_id");
+  useEffect(() => {
+    const token = localStorage.getItem("ak_auth_token");
+    if (!cancelledStripeSession || !token) return;
+    const pending = localStorage.getItem("ak_pending_order");
+    if (!pending) return;
+    const order = JSON.parse(pending);
+    if (!order.order_id || order.session_id !== cancelledStripeSession) return;
+    void fetch(`${API_URL}/orders/${order.order_id}/cancel-pending-payment`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    }).then(response => {
+      if (response.ok && localStorage.getItem("ak_pending_order") === pending) {
+        localStorage.removeItem("ak_pending_order");
+      }
+    }).catch(() => { /* The server retries expired holds. */ });
+  }, [cancelledStripeSession]);
   const message = cancelledStripeSession
     ? "Le paiement Stripe a ete annule ou refuse. Votre panier est conserve."
     : localStorage.getItem("ak_order_failure") ||

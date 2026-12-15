@@ -8,6 +8,7 @@ on:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    concurrency: deploy-akfashionplus
 
     steps:
       - name: Recuperer le code
@@ -50,12 +51,26 @@ jobs:
           "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}" \
           "echo 'Connexion SSH GitHub -> Plesk OK'"
 
+      # Opt-in for an existing installation. Keep this variable unset for
+      # manual imports. Never execute historical SQL dumps during deployment.
+      - name: Sauvegarder et migrer la base avant le deploiement
+        if: ${{ vars.ENABLE_DB_MIGRATIONS == 'true' }}
+        working-directory: ./api
+        run: |
+          rsync -azR -e "ssh -i ~/.ssh/github_akfashionplus" \
+            scripts/migrate.mjs migrations/gestion-commerciale.sql \
+            "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}:${{ secrets.SERVER_PATH }}/"
+          ssh -i ~/.ssh/github_akfashionplus \
+            "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}" \
+            "export PATH=/var/www/vhosts/akfashionplus.com/.nodenv/bin:/var/www/vhosts/akfashionplus.com/.nodenv/shims:\$PATH && export NODENV_VERSION=24 && cd ${{ secrets.SERVER_PATH }} && node scripts/migrate.mjs"
+
       - name: Deployer API vers Plesk
         run: |
           rsync -avz --delete \
             --exclude=".env" \
             --exclude="node_modules/" \
             --exclude="uploads/" \
+            --exclude=".akfashionplus/" \
             -e "ssh -i ~/.ssh/github_akfashionplus" \
             ./api/ \
             "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}:${{ secrets.SERVER_PATH }}/"
