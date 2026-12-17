@@ -1,5 +1,6 @@
 import { stockTransaction as transaction } from "../config/database.js";
 import { confirmReservations } from "../services/inventory.service.js";
+import { queuePaidOrder } from "../services/moloniInvoices.service.js";
 import { created, fail, ok } from "../utils/apiResponse.js";
 import { stripe } from "../config/stripe.js";
 import * as GiftCard from "../models/giftCard.model.js";
@@ -358,6 +359,7 @@ export async function payOrderWithGiftCard(req, res) {
     );
 
     await confirmReservations(connection, order.id);
+    await queuePaidOrder(connection, order.id);
     if (nextBalance <= 0) {
       await connection.execute(
         "UPDATE gift_cards SET status = 'fully_used' WHERE id = ?",

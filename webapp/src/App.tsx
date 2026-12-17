@@ -25,6 +25,7 @@ import UserNotificationsPage from "./pages/user/NotificationsPage";
 import UserOrderDetailsPage from "./pages/user/OrderDetailsPage";
 import UserOrdersPage from "./pages/user/OrdersPage";
 import UserProfilePage from "./pages/user/ProfilePage";
+import BillingForm from "./components/BillingForm";
 import UserRentalsPage from "./pages/user/RentalsPage";
 import AdminDashboardPage from "./pages/admin/AdminDashboardPage";
 import AdminBranchesPage from "./pages/admin/BranchesPage";
@@ -33,6 +34,7 @@ import PurchasesPage from "./pages/admin/PurchasesPage";
 import InventoryPage from "./pages/admin/InventoryPage";
 import ExpensesPage from "./pages/admin/ExpensesPage";
 import FinancePage from "./pages/admin/FinancePage";
+import MoloniPage from "./pages/admin/MoloniPage";
 import StockActivityPage from "./pages/admin/StockActivityPage";
 import AdminCategoriesPage from "./pages/admin/CategoriesPage";
 import AdminGiftCardsPage from "./pages/admin/GiftCardsPage";
@@ -193,6 +195,7 @@ const routes: Record<string, string> = {
   "admin-purchases": "/admin/purchases",
   "admin-expenses": "/admin/expenses",
   "admin-finance": "/admin/finance",
+  "admin-moloni": "/admin/moloni",
   "admin-stock": "/admin/stock",
   "admin-adjustments": "/admin/stock/adjustments",
   "admin-gift-cards": "/admin/gift-cards",
@@ -1042,6 +1045,18 @@ function App() {
         );
       }
 
+      if (page === "admin-moloni") {
+        return (
+          <MoloniPage
+            go={go}
+            logout={logout}
+            page={page}
+            sessionEmail={session?.email}
+            sessionName={session?.name}
+          />
+        );
+      }
+
       if (page === "admin-finance") {
         return (
           <FinancePage
@@ -1694,7 +1709,8 @@ function CheckoutPage({
   go: (page: string) => void;
   setSession: (session: Session | null) => void;
 }) {
-  const { language } = useLanguage();
+  const { language, t } = useLanguage();
+  const [billingPending, setBillingPending] = useState(false);
   const [beneficiaryName, setBeneficiaryName] = useState("Alfredo Kavula");
   const [beneficiaryPhone, setBeneficiaryPhone] = useState("+244 912 345 678");
   const [address, setAddress] = useState("Rua Rainha Ginga, No 23");
@@ -1837,6 +1853,10 @@ function CheckoutPage({
 
   async function submitOrder() {
     setError("");
+    if (billingPending) {
+      setError(t["billing.pending"]);
+      return;
+    }
     if (!cart.length) {
       setError("Votre panier est vide.");
       return;
@@ -2057,6 +2077,9 @@ function CheckoutPage({
           </select>
           </label>
         </div>
+        {localStorage.getItem("ak_auth_token") && (
+          <BillingForm disabled={submitting} onPending={setBillingPending} />
+        )}
         <label className="resale-option">
           <input
             checked={resellToCompany}

@@ -10,7 +10,7 @@ import mysql from "mysql2/promise";
 
 // Only the cumulative commercial migration is managed here, never database.sql
 // or the historical patches. Bump this marker when appending the next block.
-const version = "commercial_007";
+const version = "commercial_014";
 const config = {
   host: process.env.DB_HOST || "localhost",
   port: Number(process.env.DB_PORT || 3306),

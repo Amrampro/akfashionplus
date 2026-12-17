@@ -5,7 +5,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { Boxes, ChartNoAxesCombined, ClipboardCheck, History, ReceiptText, Truck, Wallet } from "lucide-react";
+import { Boxes, ChartNoAxesCombined, ClipboardCheck, History, Plug, ReceiptText, Truck, Wallet } from "lucide-react";
 import { LanguageContext } from "../../contexts/LanguageContext";
 import { get } from "../../services/api";
 import type { Language } from "../../types";
@@ -63,6 +63,7 @@ const modules = [
     links: [
       ["admin-finance", "finance", "finance"],
       ["admin-expenses", "expenses", "expenses"],
+      ["admin-moloni", "moloni", "moloni"],
     ],
   },
   {
@@ -203,7 +204,9 @@ export default function AdminLayout({
                     title={text(titles[id])}
                     type="button"
                   >
-                    {icon === "finance" ? (
+                    {icon === "moloni" ? (
+                      <Plug className="admin-nav-icon" aria-hidden="true" />
+                    ) : icon === "finance" ? (
                       <ChartNoAxesCombined className="admin-nav-icon" aria-hidden="true" />
                     ) : icon === "expenses" ? (
                       <Wallet className="admin-nav-icon" aria-hidden="true" />

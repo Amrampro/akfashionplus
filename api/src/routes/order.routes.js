@@ -1,4 +1,5 @@
 import express from "express";
+import { downloadInvoice, limitInvoiceDownloads } from "../controllers/invoice.controller.js";
 import {
   cancelPendingOrderPayment,
   checkout,
@@ -21,6 +22,7 @@ router.get("/", requireAuth, listOrders);
 router.post("/checkout", requireAuth, checkout);
 router.post("/direct-checkout", requireAuth, directCheckout);
 router.get("/:id", requireAuth, getOrder);
+router.get("/:id/invoice.pdf", requireAuth, requireRole("user"), limitInvoiceDownloads, downloadInvoice);
 router.post(
   "/:id/cancel-pending-payment",
   requireAuth,

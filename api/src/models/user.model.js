@@ -10,7 +10,7 @@ export async function deleteOwnAccount(id) {
     const [images] = await connection.execute(`SELECT i.image_url FROM second_hand_proposal_images i
       JOIN second_hand_proposals p ON p.id = i.proposal_id WHERE p.user_id = :id`, { id });
     await connection.execute("DELETE FROM password_reset_tokens WHERE email = :email", { email: users[0].email });
-    for (const table of ["user_addresses", "favorites", "notifications", "product_reviews", "carts", "second_hand_proposals"]) {
+    for (const table of ["customer_billing", "user_addresses", "favorites", "notifications", "product_reviews", "carts", "second_hand_proposals"]) {
       await connection.execute(`DELETE FROM ${table} WHERE user_id = :id`, { id });
     }
     await connection.execute(`UPDATE users SET first_name = 'Deleted', last_name = 'Account',

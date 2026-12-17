@@ -365,3 +365,212 @@ INSERT INTO schema_migrations (version)
 SELECT 'commercial_007' FROM DUAL
 WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'commercial_007');
 COMMIT;
+
+-- Moloni ON : connexion en lecture seule. La cle reste sur le serveur.
+-- Une entreprise sans ligne est en pause, y compris apres un changement d'ID.
+CREATE TABLE IF NOT EXISTS moloni_connections (
+    company_id INT UNSIGNED PRIMARY KEY,
+    enabled TINYINT(1) NOT NULL DEFAULT 0,
+    updated_by BIGINT UNSIGNED NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS moloni_connection_checks (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    company_id INT UNSIGNED NOT NULL,
+    company_name VARCHAR(255) NULL,
+    result VARCHAR(32) NOT NULL,
+    checked_by BIGINT UNSIGNED NULL,
+    checked_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_moloni_checks (company_id, id),
+    FOREIGN KEY (company_id) REFERENCES moloni_connections(company_id),
+    FOREIGN KEY (checked_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+START TRANSACTION;
+INSERT INTO commercial_role_permissions (role, permission)
+SELECT 'admin', 'moloni.manage' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'commercial_008')
+  AND NOT EXISTS (SELECT 1 FROM commercial_role_permissions
+                  WHERE role = 'admin' AND permission = 'moloni.manage');
+
+INSERT INTO schema_migrations (version)
+SELECT 'commercial_008' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'commercial_008');
+COMMIT;
+
+-- Moloni ON : referentiel lu chez Moloni et brouillon local, sans emission.
+CREATE TABLE IF NOT EXISTS moloni_fiscal_settings (
+    company_id INT UNSIGNED PRIMARY KEY,
+    revision INT UNSIGNED NOT NULL,
+    catalog JSON NOT NULL,
+    draft JSON NOT NULL,
+    synced_at DATETIME NOT NULL,
+    saved_at DATETIME NULL,
+    updated_by BIGINT UNSIGNED NULL,
+    FOREIGN KEY (company_id) REFERENCES moloni_connections(company_id),
+    FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO schema_migrations (version)
+SELECT 'commercial_009' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'commercial_009');
+
+-- Moloni ON : facturation du payeur, distincte du lieu de livraison.
+-- Ne pas deduire les coordonnees fiscales des anciennes commandes.
+CREATE TABLE IF NOT EXISTS customer_billing (
+    user_id BIGINT UNSIGNED PRIMARY KEY,
+    name VARCHAR(150) NOT NULL,
+    country CHAR(2) NOT NULL,
+    vat VARCHAR(30) NULL,
+    address VARCHAR(180) NOT NULL,
+    city VARCHAR(80) NOT NULL,
+    zip_code VARCHAR(20) NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS order_billing (
+    order_id BIGINT UNSIGNED PRIMARY KEY,
+    name VARCHAR(150) NOT NULL,
+    country CHAR(2) NOT NULL,
+    vat VARCHAR(30) NULL,
+    address VARCHAR(180) NOT NULL,
+    city VARCHAR(80) NOT NULL,
+    zip_code VARCHAR(20) NOT NULL,
+    FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Une fiche Moloni par variante vendable, ou par client et par entreprise.
+CREATE TABLE IF NOT EXISTS moloni_entity_links (
+    company_id INT UNSIGNED NOT NULL,
+    kind ENUM('variant','customer') NOT NULL,
+    local_id BIGINT UNSIGNED NOT NULL,
+    remote_id INT UNSIGNED NOT NULL,
+    synced_at DATETIME NOT NULL,
+    synced_by BIGINT UNSIGNED NULL,
+    PRIMARY KEY (company_id,kind,local_id),
+    UNIQUE KEY uq_moloni_remote (company_id,kind,remote_id),
+    FOREIGN KEY (company_id) REFERENCES moloni_connections(company_id),
+    FOREIGN KEY (synced_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+INSERT INTO schema_migrations (version)
+SELECT 'commercial_010' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'commercial_010');
+
+-- Moloni ON : une demande par nouvelle commande payee, sans reprise historique.
+-- Ne pas reinitialiser la phase apres une perte de reponse de Moloni.
+CREATE TABLE IF NOT EXISTS moloni_order_invoices (
+    order_id BIGINT UNSIGNED PRIMARY KEY,
+    company_id INT UNSIGNED NOT NULL,
+    reference VARCHAR(55) NOT NULL,
+    mode ENUM('draft','issue') NOT NULL,
+    fiscal_revision INT UNSIGNED NOT NULL,
+    phase ENUM('pending','creating','finalizing','draft','issued') NOT NULL DEFAULT 'pending',
+    document_id INT UNSIGNED NULL,
+    document_number VARCHAR(160) NULL,
+    request_hash CHAR(64) NULL,
+    attempts INT UNSIGNED NOT NULL DEFAULT 0,
+    next_attempt_at DATETIME NULL,
+    last_error VARCHAR(64) NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_moloni_invoice_reference (company_id,reference),
+    UNIQUE KEY uq_moloni_invoice_document (company_id,document_id),
+    INDEX idx_moloni_due (company_id,mode,next_attempt_at),
+    FOREIGN KEY (order_id) REFERENCES orders(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO schema_migrations (version)
+SELECT 'commercial_011' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'commercial_011');
+
+-- Moloni ON : fournisseurs et factures d'achat. Garder les anciens indices ENUM.
+ALTER TABLE moloni_entity_links
+    MODIFY COLUMN kind ENUM('variant','customer','supplier') NOT NULL;
+
+-- Reserver avant l'appel distant : une reponse perdue ne permet pas de recreer la facture.
+CREATE TABLE IF NOT EXISTS moloni_purchase_links (
+    company_id INT UNSIGNED NOT NULL,
+    invoice_id BIGINT UNSIGNED NOT NULL,
+    document_id INT UNSIGNED NULL,
+    document_set_id INT UNSIGNED NOT NULL,
+    expiration_date DATE NOT NULL,
+    exemption_code VARCHAR(64) NULL,
+    request_hash CHAR(64) NOT NULL,
+    requested_by BIGINT UNSIGNED NULL,
+    requested_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    synced_at DATETIME NULL,
+    PRIMARY KEY (company_id,invoice_id),
+    UNIQUE KEY uq_moloni_purchase_doc (company_id,document_id),
+    FOREIGN KEY (company_id) REFERENCES moloni_connections(company_id),
+    FOREIGN KEY (invoice_id) REFERENCES purchase_invoices(id),
+    FOREIGN KEY (requested_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+INSERT INTO schema_migrations (version)
+SELECT 'commercial_012' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'commercial_012');
+
+-- Moloni ON : remboursements confirmes et avoirs clients.
+-- Plusieurs evenements Stripe peuvent concerner le meme remboursement.
+CREATE TABLE IF NOT EXISTS stripe_payment_refunds (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    stripe_refund_id VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+    stripe_intent_id VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    payment_id BIGINT UNSIGNED NULL,
+    amount_eur DECIMAL(12,2) UNSIGNED NOT NULL,
+    failed_at DATETIME NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (payment_id) REFERENCES payments(id),
+    INDEX idx_refund_intent (stripe_intent_id,payment_id),
+    INDEX idx_refund_payment (payment_id,failed_at)
+) ENGINE=InnoDB;
+
+-- Une seule tentative de creation par remboursement, meme si la reponse se perd.
+CREATE TABLE IF NOT EXISTS moloni_credit_notes (
+    refund_id BIGINT UNSIGNED PRIMARY KEY,
+    company_id INT UNSIGNED NOT NULL,
+    order_id BIGINT UNSIGNED NOT NULL,
+    source_document_id INT UNSIGNED NOT NULL,
+    document_id INT UNSIGNED NULL,
+    document_set_id INT UNSIGNED NOT NULL,
+    quantities JSON NOT NULL,
+    request_hash CHAR(64) NOT NULL,
+    requested_by BIGINT UNSIGNED NULL,
+    requested_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    synced_at DATETIME NULL,
+    UNIQUE KEY uq_moloni_credit (company_id,document_id),
+    INDEX idx_credit_source (company_id,order_id),
+    FOREIGN KEY (order_id) REFERENCES orders(id),
+    FOREIGN KEY (refund_id) REFERENCES stripe_payment_refunds(id),
+    FOREIGN KEY (requested_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+INSERT INTO schema_migrations (version)
+SELECT 'commercial_013' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'commercial_013');
+
+-- Moloni ON : journal administratif. Aucune cle, URL, reponse brute ou donnee de facturation.
+CREATE TABLE IF NOT EXISTS moloni_activity (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    company_id INT UNSIGNED NOT NULL,
+    kind ENUM('FR','FF','NC','customer','variant','supplier') NOT NULL,
+    local_id BIGINT UNSIGNED NOT NULL,
+    remote_id INT UNSIGNED NULL,
+    action ENUM('sync','retry','check','pdf') NOT NULL,
+    document_state ENUM('draft','issued','void') NULL,
+    document_number VARCHAR(160) NULL,
+    error_code VARCHAR(64) NULL,
+    actor_id BIGINT UNSIGNED NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_moloni_timeline (company_id,id),
+    INDEX idx_moloni_resource (company_id,kind,local_id,remote_id,id),
+    FOREIGN KEY (company_id) REFERENCES moloni_connections(company_id),
+    FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO schema_migrations (version)
+SELECT 'commercial_014' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'commercial_014');

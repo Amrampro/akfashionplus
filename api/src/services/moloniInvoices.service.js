@@ -1,0 +1,233 @@
+import { createHash } from "node:crypto";
+import { db, query } from "../config/database.js";
+import { moloniConfig, issueApproved } from "./moloni.service.js";
+import { recordActivity } from "./moloniAdmin.service.js";
+import {
+  InvoiceProblem,
+  checkReceiptAccount,
+  findReceipt,
+  receiptPlan,
+  sendReceipt,
+  verifyReceipt,
+} from "./moloniReceipt.service.js";
+
+export function invoiceConfig() {
+  const mode = process.env.MOLONI_INVOICE_MODE;
+  const revision = Number(process.env.MOLONI_INVOICE_FISCAL_REVISION);
+  return {
+    mode: ["draft", "issue"].includes(mode) ? mode : "off",
+    issueApproved: issueApproved(moloniConfig().companyId, revision),
+    revision:
+      Number.isInteger(revision) && revision > 0 && revision <= 4294967295
+        ? revision
+        : 0,
+  };
+}
+
+// Transactional outbox: no network call on the checkout or Stripe webhook path.
+export async function queuePaidOrder(connection, orderId) {
+  const { companyId } = moloniConfig();
+  const { mode, revision } = invoiceConfig();
+  if (mode === "off" || !companyId) return;
+  await connection.execute(
+    `INSERT INTO moloni_order_invoices (order_id,company_id,reference,mode,fiscal_revision,next_attempt_at)
+     SELECT id,?,CONCAT('AK-',order_number),?,?,NOW() FROM orders
+     WHERE id=? AND payment_status='paid' AND status NOT IN ('cancelled','pending_payment')
+     ON DUPLICATE KEY UPDATE order_id=moloni_order_invoices.order_id`,
+    [companyId, mode, revision, orderId],
+  );
+}
+
+const fingerprint = (plan) =>
+  createHash("sha256").update(JSON.stringify(plan)).digest("hex");
+
+async function readyToSend(c, job, hash) {
+  const config = moloniConfig();
+  const [[state]] = await c.execute(
+    "SELECT enabled FROM moloni_connections WHERE company_id=?",
+    [job.company_id],
+  );
+  if (
+    !state?.enabled ||
+    config.companyId !== job.company_id ||
+    config.keyStatus !== "configured" ||
+    invoiceConfig().mode !== job.mode
+  )
+    throw new InvoiceProblem("paused");
+  if (fingerprint(await receiptPlan(c, job)) !== hash)
+    throw new InvoiceProblem("orderChanged");
+}
+
+async function processOne(c, job, signal) {
+  const plan = await receiptPlan(c, job);
+  const hash = fingerprint(plan);
+  if (job.request_hash && job.request_hash !== hash)
+    throw new InvoiceProblem("orderChanged");
+  await checkReceiptAccount(job, plan, signal);
+  let doc = await findReceipt(job, signal);
+  if (job.phase === "pending") {
+    if (doc) throw new InvoiceProblem("referenceConflict");
+    await readyToSend(c, job, hash);
+    // Persist BEFORE sending: after a crash, only look up this reference. A missing
+    // response cannot prove that the remote system did not create the document.
+    const [claimed] = await c.execute(
+      "UPDATE moloni_order_invoices SET phase='creating',request_hash=? WHERE order_id=? AND phase='pending'",
+      [hash, job.order_id],
+    );
+    if (claimed.affectedRows !== 1) return;
+    doc = await sendReceipt(job, plan, signal);
+  }
+  if (!doc) throw new InvoiceProblem("uncertain");
+  verifyReceipt(job, plan, doc);
+  if (doc.status === 0 && job.mode === "issue") {
+    // Always close by the persisted ID. Re-read the remote draft on a separate
+    // pass so any edit, refund, or pause in the meantime stops finalization.
+    if (job.phase !== "finalizing") {
+      await c.execute(
+        `UPDATE moloni_order_invoices SET phase='finalizing',document_id=?,
+        attempts=0,next_attempt_at=NOW(),last_error=NULL WHERE order_id=?`,
+        [doc.documentId, job.order_id],
+      );
+      return;
+    }
+    await readyToSend(c, job, hash);
+    doc = await sendReceipt(job, plan, signal);
+    verifyReceipt(job, plan, doc);
+    if (doc.status !== 1) throw new InvoiceProblem("uncertain");
+  }
+  const issued = doc.status === 1;
+  const number = issued ? "FR " + doc.documentSetName + "/" + doc.number : null;
+  await c.execute(
+    `UPDATE moloni_order_invoices SET phase=?, document_id=?, document_number=?,
+     last_error=NULL,next_attempt_at=NULL WHERE order_id=?`,
+    [issued ? "issued" : "draft", doc.documentId, number, job.order_id],
+  );
+  await recordActivity(
+    {
+      companyId: job.company_id,
+      kind: "FR",
+      id: job.order_id,
+      action: "sync",
+      remoteId: doc.documentId,
+      state: issued ? "issued" : "draft",
+      number,
+    },
+    c,
+  );
+}
+
+const transient = new Set([
+  "unavailable",
+  "timeout",
+  "limited",
+  "uncertain",
+  "paused",
+]);
+async function attempt(c, job) {
+  const signal = AbortSignal.timeout(25000);
+  try {
+    await processOne(c, job, signal);
+  } catch (e) {
+    // No remote response body, customer data or secrets in diagnostics.
+    const reason =
+      e instanceof InvoiceProblem
+        ? e.message
+        : signal.aborted
+          ? "timeout"
+          : e.code === "ER_DUP_ENTRY"
+            ? "referenceConflict"
+            : "unavailable";
+    const retry = transient.has(reason) && job.attempts < 6;
+    await recordActivity(
+      {
+        companyId: job.company_id,
+        kind: "FR",
+        id: job.order_id,
+        action: "sync",
+        remoteId: job.document_id,
+        error: reason,
+      },
+      c,
+    );
+    await c.execute(
+      `UPDATE moloni_order_invoices SET last_error=?,attempts=attempts+1,
+      next_attempt_at=IF(?,TIMESTAMPADD(SECOND,?,NOW()),NULL) WHERE order_id=?`,
+      [
+        reason,
+        Number(retry),
+        30 * 2 ** Math.min(job.attempts, 6),
+        job.order_id,
+      ],
+    );
+  }
+}
+
+export async function processDueInvoices() {
+  const { companyId, keyStatus } = moloniConfig();
+  const { mode } = invoiceConfig();
+  if (mode === "off" || !companyId || keyStatus !== "configured") return;
+  const c = await db.getConnection();
+  const lock = "ak:moloni:invoices:" + companyId;
+  let locked = false;
+  try {
+    const [[row]] = await c.execute("SELECT GET_LOCK(?,0) AS acquired", [lock]);
+    locked = row.acquired === 1;
+    if (!locked) return;
+    for (let i = 0; i < 10; i++) {
+      const [[job]] = await c.execute(
+        `SELECT j.* FROM moloni_order_invoices j JOIN moloni_connections m ON m.company_id=j.company_id
+         WHERE j.company_id=? AND m.enabled=1 AND j.mode=? AND j.next_attempt_at<=NOW()
+           AND j.phase IN ('pending','creating','finalizing')
+         ORDER BY j.next_attempt_at,j.order_id LIMIT 1`,
+        [companyId, mode],
+      );
+      if (!job) break;
+      await attempt(c, job);
+    }
+  } finally {
+    try {
+      if (locked) await c.execute("SELECT RELEASE_LOCK(?)", [lock]);
+      c.release();
+    } catch {
+      c.destroy();
+    }
+  }
+}
+
+export async function issuedInvoice(orderId, userId) {
+  const [invoice] = await query(
+    `SELECT j.company_id,j.document_id,j.document_number,j.reference,o.total_eur
+    FROM moloni_order_invoices j JOIN orders o ON o.id=j.order_id
+    WHERE j.company_id=:companyId AND j.order_id=:orderId AND j.phase='issued'
+    AND (:userId IS NULL OR o.user_id=:userId)`,
+    { companyId: moloniConfig().companyId, orderId, userId },
+  );
+  return invoice;
+}
+
+export async function invoiceQueue(companyId) {
+  const items = await query(
+    `SELECT j.order_id AS orderId,o.order_number AS orderNumber,j.mode,j.phase,
+      j.document_number AS documentNumber,j.last_error AS reason,j.attempts,
+      j.next_attempt_at IS NULL AND j.last_error IS NOT NULL AS blocked
+    FROM moloni_order_invoices j JOIN orders o ON o.id=j.order_id
+    WHERE j.company_id=:companyId
+    ORDER BY (j.last_error IS NOT NULL) DESC, j.updated_at DESC, j.order_id DESC LIMIT 50`,
+    { companyId },
+  );
+  return { companyId, ...invoiceConfig(), items };
+}
+
+export async function retryInvoice(companyId, orderId) {
+  const { mode, revision } = invoiceConfig();
+  if (mode === "off" || !revision) return false;
+  // A retry never resets an uncertain creation or promotes a draft to production.
+  const result = await query(
+    `UPDATE moloni_order_invoices SET next_attempt_at=NOW(),last_error=NULL,attempts=0,
+    fiscal_revision=IF(phase='pending',:revision,fiscal_revision)
+    WHERE company_id=:companyId AND order_id=:orderId AND mode=:mode AND next_attempt_at IS NULL
+      AND last_error IS NOT NULL AND phase IN ('pending','creating','finalizing')`,
+    { companyId, orderId, mode, revision },
+  );
+  return result.affectedRows === 1;
+}

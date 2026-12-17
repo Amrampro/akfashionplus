@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { get } from "../../services/api";
+import { Download } from "lucide-react";
+import { downloadDocument, get } from "../../services/api";
+import { useLanguage } from "../../hooks/useLanguage";
 import { formatAoa, formatEur } from "../../utils/currency";
 
 type OrderItem = {
@@ -59,6 +61,7 @@ type HistoryItem = {
 
 type UserOrderDetails = {
   id: number;
+  invoice_number?: string | null;
   order_number: string;
   status: string;
   payment_status: string;
@@ -125,6 +128,8 @@ function label(map: Record<string, string>, value: string | null | undefined) {
 }
 
 export default function OrderDetailsPage({ go }: { go: (page: string) => void }) {
+  const { t } = useLanguage();
+  const [pdf, setPdf] = useState<"idle" | "loading" | "error">("idle");
   const [selectedOrderId] = useState(() =>
     localStorage.getItem("ak_selected_order_id"),
   );
@@ -208,6 +213,23 @@ export default function OrderDetailsPage({ go }: { go: (page: string) => void })
         </button>
       </section>
 
+      {order.invoice_number && (
+        <div className="ak-invoice-download" data-no-translate>
+          <strong>{order.invoice_number}</strong>
+          <button type="button" disabled={pdf === "loading"} onClick={async () => {
+            setPdf("loading");
+            try {
+              await downloadDocument("/orders/" + order.id + "/invoice.pdf", "FR-" + order.order_number + ".pdf");
+              setPdf("idle");
+            } catch {
+              setPdf("error");
+            }
+          }}>
+            <Download size={16} aria-hidden />{t[pdf === "loading" ? "moloni.loading" : "moloni.invoice.pdf"]}
+          </button>
+          {pdf === "error" && <span role="alert">{t["moloni.invoice.noPdf"]}</span>}
+        </div>
+      )}
       <section className="user-order-summary">
         <article>
           <span>Total paye</span>

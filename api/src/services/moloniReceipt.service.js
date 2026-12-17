@@ -1,0 +1,457 @@
+import {
+  checkCompany,
+  issueApproved,
+  moloniRequest,
+} from "./moloni.service.js";
+import { fiscalSettings } from "./moloniFiscal.service.js";
+
+export class InvoiceProblem extends Error {}
+function requireValue(condition, reason) {
+  if (!condition) throw new InvoiceProblem(reason);
+}
+
+const positiveId = (n) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
+const cents = (v) => (typeof v === "number" ? Math.round(v * 100) : NaN);
+const text = (v) => (v ?? "").trim();
+
+function invoiceLine(item, ordering, country, { catalog, draft }) {
+  const rule = draft[country + "." + item.kind];
+  const vat = catalog.vat.find((t) => "vat:" + t.id === rule);
+  const exempt = catalog.exemptions.find((t) => "exempt:" + t.code === rule);
+  requireValue(vat || exempt, "taxRule");
+  requireValue(positiveId(item.remoteId), "productLink");
+  requireValue(
+    positiveId(item.qty) &&
+      item.price >= 0 &&
+      cents(item.price) * item.qty === cents(item.total),
+    "lineAmount",
+  );
+  // AK checkout currently charges the stored price, with no separate VAT surcharge.
+  // Never add VAT on top of a settled payment.
+  requireValue(
+    draft.priceBasis === "inclusive" ||
+      (draft.priceBasis === "exclusive" && exempt),
+    "priceBasis",
+  );
+  const price = vat ? item.price / (1 + vat.value / 100) : item.price;
+  return {
+    productId: item.remoteId,
+    ordering,
+    qty: item.qty,
+    name: item.name.slice(0, 150),
+    price: Number(price.toFixed(6)),
+    movedStock: false,
+    discount: 0,
+    ...(vat
+      ? {
+          taxes: [
+            { taxId: vat.id, value: vat.value, ordering: 1, cumulative: false },
+          ],
+        }
+      : { taxes: [], exemptionReason: exempt.code }),
+  };
+}
+
+export async function receiptPlan(connection, job) {
+  const { company_id: companyId, order_id: orderId } = job;
+  // Keep the paid order in the queue, but never start or close a live receipt
+  // on the basis of an approval for another company or fiscal revision.
+  if (job.mode === "issue")
+    requireValue(issueApproved(companyId, job.fiscal_revision), "approval");
+  const [[order]] = await connection.execute(
+    `SELECT o.user_id,o.total_eur,o.subtotal_eur,o.shipping_total_eur,o.discount_total_eur,
+       o.paid_total_eur,o.refunded_total_eur,o.payment_status,o.status,o.resell_to_company,
+       o.fulfillment_type,o.shipping_country_code,b.country_code AS branchCountry,
+       UNIX_TIMESTAMP(o.paid_at)*1000 AS paidAt
+     FROM orders o LEFT JOIN branches b ON b.id=o.branch_id WHERE o.id=?`,
+    [orderId],
+  );
+  requireValue(
+    order?.payment_status === "paid" &&
+      !["cancelled", "pending_payment"].includes(order.status) &&
+      order.paidAt &&
+      order.total_eur > 0 &&
+      !order.refunded_total_eur &&
+      cents(order.paid_total_eur) === cents(order.total_eur),
+    "payment",
+  );
+  requireValue(!order.discount_total_eur, "specialCase");
+  const country =
+    order.fulfillment_type === "delivery"
+      ? order.shipping_country_code
+      : order.branchCountry || process.env.MOLONI_PICKUP_COUNTRY;
+  requireValue(country === "PT" || country === "AO", "destination");
+  const settings = await fiscalSettings(companyId, connection);
+  const { catalog, draft } = settings;
+  requireValue(
+    settings.savedAt &&
+      catalog &&
+      settings.revision === job.fiscal_revision &&
+      job.fiscal_revision ===
+        Number(process.env.MOLONI_INVOICE_FISCAL_REVISION),
+    "fiscalRevision",
+  );
+  const documentSetId = Number(draft["series.FR"]);
+  requireValue(
+    catalog.series.FR.some((s) => s.id === documentSetId && s.active),
+    "series",
+  );
+  const [[billing]] = await connection.execute(
+    `SELECT b.name,b.country,b.city,b.zip_code,b.vat,b.address,l.remote_id AS customerId
+     FROM order_billing b LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind='customer'
+     AND l.local_id=? WHERE b.order_id=?`,
+    [companyId, order.user_id, orderId],
+  );
+  const customerId = billing
+    ? billing.customerId
+    : Number(process.env.MOLONI_CONSUMER_CUSTOMER_ID);
+  requireValue(positiveId(customerId), "customerLink");
+
+  const [lines] = await connection.execute(
+    `SELECT i.item_type,i.resell_to_company,i.product_variant_id AS variantId,
+       i.product_name,i.size,i.color,i.condition_type,i.quantity AS qty,
+       i.unit_price_eur AS price,i.line_total_eur AS total,l.remote_id AS remoteId,
+       i.rental_days,i.rental_price_per_day_eur,i.rental_deposit_eur,i.rental_status,
+       DATE_FORMAT(i.rental_start_date,'%Y-%m-%d') AS startDate,
+       DATEDIFF(i.rental_end_date,i.rental_start_date) AS duration,
+       DATE_FORMAT(i.rental_end_date,'%Y-%m-%d') AS endDate,
+       g.amount_eur AS giftAmount,g.status AS giftStatus
+     FROM order_items i LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind='variant'
+       AND l.local_id=i.product_variant_id LEFT JOIN company_resales g ON g.order_item_id=i.id
+       WHERE i.order_id=? ORDER BY i.id`,
+    [companyId, orderId],
+  );
+  requireValue(
+    lines.length &&
+      !!order.resell_to_company === lines.some((i) => i.resell_to_company),
+    "specialCase",
+  );
+  const subtotal = lines.reduce((sum, i) => sum + cents(i.total), 0);
+  requireValue(
+    subtotal === cents(order.subtotal_eur) &&
+      subtotal + cents(order.shipping_total_eur) === cents(order.total_eur),
+    "lineAmount",
+  );
+  const items = [];
+  function service(kind, name, qty, price, total) {
+    const remoteId = Number(
+      process.env["MOLONI_" + kind.toUpperCase() + "_PRODUCT_ID"],
+    );
+    requireValue(positiveId(remoteId), kind);
+    requireValue(
+      !items.some((i) => i.remoteId === remoteId && i.kind !== kind),
+      "service",
+    );
+    items.push({ kind, name, qty, price, total, remoteId });
+  }
+  for (const i of lines) {
+    const name = [i.product_name, i.size, i.color].filter(Boolean).join(" · ");
+    if (i.item_type === "rental") {
+      requireValue(
+        !i.resell_to_company &&
+          !i.giftStatus &&
+          positiveId(i.rental_days) &&
+          i.rental_days === i.duration &&
+          i.startDate &&
+          i.endDate &&
+          !["cancelled", "not_applicable"].includes(i.rental_status),
+        "specialCase",
+      );
+      const units = i.qty * i.rental_days;
+      const deposit = i.rental_deposit_eur;
+      const fee = cents(i.price) * units;
+      requireValue(
+        i.price === i.rental_price_per_day_eur &&
+          fee > 0 &&
+          deposit >= 0 &&
+          fee + cents(deposit) === cents(i.total),
+        "lineAmount",
+      );
+      service(
+        "rental",
+        `Aluguer ${i.startDate} / ${i.endDate} · ${name}`,
+        units,
+        i.price,
+        fee / 100,
+      );
+      // Checkout stores one deposit per rental line, not per unit or per day.
+      if (deposit > 0)
+        service("deposit", "Caução · " + name, 1, deposit, deposit);
+    } else if (i.resell_to_company) {
+      requireValue(
+        i.giftAmount === i.total &&
+          !["cancelled", "rejected"].includes(i.giftStatus),
+        "gift",
+      );
+      service("gift", "Oferta · " + name, i.qty, i.price, i.total);
+    } else {
+      requireValue(i.item_type === "purchase" && !i.giftStatus, "specialCase");
+      items.push({
+        ...i,
+        kind: i.condition_type === "new" ? "sale" : "second_hand",
+        name,
+      });
+    }
+  }
+  if (order.shipping_total_eur > 0) {
+    service(
+      "shipping",
+      "Portes de envio",
+      1,
+      order.shipping_total_eur,
+      order.shipping_total_eur,
+    );
+  }
+  const products = items.map((item, index) =>
+    invoiceLine(item, index + 1, country, settings),
+  );
+  const [paid] = await connection.execute(
+    `SELECT method,SUM(amount_eur) AS amount FROM payments
+     WHERE order_id=? AND purpose='order' AND status='succeeded' GROUP BY method ORDER BY method`,
+    [orderId],
+  );
+  requireValue(
+    paid.reduce((sum, p) => sum + cents(p.amount), 0) ===
+      cents(order.total_eur),
+    "payment",
+  );
+  const date = new Date(order.paidAt).toISOString();
+  const payments = paid.map((p) => {
+    const paymentMethodId = Number(draft["payments." + p.method]);
+    requireValue(
+      p.amount > 0 && catalog.payments.some((m) => m.id === paymentMethodId),
+      "paymentMethod",
+    );
+    return { paymentMethodId, value: p.amount, date };
+  });
+  return {
+    billing: billing ?? null,
+    total: cents(order.total_eur),
+    userId: order.user_id,
+    variants: items.map((i) => i.variantId ?? null),
+    destination: country,
+    data: {
+      ourReference: job.reference,
+      documentSetId,
+      customerId,
+      products,
+      payments,
+      status: 0,
+    },
+  };
+}
+
+const fields = `documentId companyId documentSetId documentSetName number ourReference
+  status nullified totalValue customerId entityName entityVat entityAddress entityCity entityZipCode
+  products { productId ordering name qty price discount exemptionReason movedStock taxes { taxId value } }
+  payments { paymentMethodId value }`;
+
+async function request(companyId, operation, query, params, signal) {
+  const result = await moloniRequest(
+    operation,
+    query,
+    { companyId, ...params },
+    signal,
+  );
+  if (result.result) throw new InvoiceProblem(result.result);
+  return result;
+}
+
+export async function checkDocumentSeries(id, documentSetId, apiCode, signal) {
+  const company = await checkCompany(signal, false);
+  requireValue(company.data?.companyId === id, company.result || "mismatch");
+  const series = await request(
+    id,
+    "documentSet",
+    `query SeriesAK($companyId:Int!,$documentSetId:Int!){
+    documentSet(companyId:$companyId,documentSetId:$documentSetId) {
+      errors {field msg} data {documentSetId visible companyId documentTypes {documentType {apiCode} at {state}}}
+    }}`,
+    { documentSetId },
+    signal,
+  );
+  requireValue(
+    series.data.companyId === id &&
+      series.data.documentSetId === documentSetId &&
+      series.data.visible === 1 &&
+      series.data.documentTypes?.some(
+        (t) => t.documentType?.apiCode === apiCode && t.at?.state === "active",
+      ),
+    "series",
+  );
+}
+
+export async function checkReceiptAccount(job, plan, signal) {
+  const id = job.company_id;
+  const { documentSetId, customerId } = plan.data;
+  await checkDocumentSeries(id, documentSetId, "invoiceReceipt", signal);
+  const { data: c } = await request(
+    id,
+    "customer",
+    `query BillingAK($companyId:Int!,$customerId:Int!){
+    customer(companyId:$companyId,customerId:$customerId){
+      errors {field msg} data {customerId number visible isDefault name vat address city zipCode country {iso3166_1}}
+    }}`,
+    { customerId },
+    signal,
+  );
+  const b = plan.billing;
+  requireValue(
+    c.customerId === customerId &&
+      c.visible === 1 &&
+      (b
+        ? c.number === "AK-C-" + plan.userId &&
+          text(c.name) === b.name &&
+          text(c.vat) === text(b.vat) &&
+          text(c.address) === b.address &&
+          text(c.city) === b.city &&
+          text(c.zipCode) === b.zip_code &&
+          c.country?.iso3166_1?.toUpperCase() === b.country
+        : c.isDefault === true && !text(c.vat)),
+    "customerMismatch",
+  );
+  const services = new Set(
+    plan.data.products
+      .filter((_, k) => plan.variants[k] === null)
+      .map((p) => p.productId),
+  );
+  for (const productId of services) {
+    requireValue(
+      !plan.data.products.some(
+        (p, k) => p.productId === productId && plan.variants[k] !== null,
+      ),
+      "service",
+    );
+    const { data: p } = await request(
+      id,
+      "product",
+      `query ShippingAK($companyId:Int!,$productId:Int!){
+      product(companyId:$companyId,productId:$productId){
+        errors {field msg} data {productId type visible hasStock}
+      }}`,
+      { productId },
+      signal,
+    );
+    requireValue(
+      p.productId === productId &&
+        p.type === 2 &&
+        p.visible === 1 &&
+        p.hasStock === false,
+      "service",
+    );
+  }
+}
+
+export async function findReceipt(job, signal) {
+  if (job.document_id) {
+    const result = await request(
+      job.company_id,
+      "invoiceReceipt",
+      `query ReceiptAK($companyId:Int!,$id:Int!){
+      invoiceReceipt(companyId:$companyId,documentId:$id){errors {field msg} data {${fields}}}
+    }`,
+      { id: job.document_id },
+      signal,
+    );
+    return result.data;
+  }
+  const result = await request(
+    job.company_id,
+    "invoiceReceipts",
+    `query ReceiptsAK($companyId:Int!,$ref:String!){
+    invoiceReceipts(companyId:$companyId,options:{search:{field:ourReference,value:$ref},pagination:{page:1,qty:2}}){
+      errors {field msg} data {${fields}} options {pagination {count page}}
+    }}`,
+    { ref: job.reference },
+    signal,
+  );
+  requireValue(
+    Array.isArray(result.data) &&
+      result.pagination?.count === result.data.length &&
+      result.data.length <= 1 &&
+      result.data.every((d) => d.ourReference === job.reference),
+    "referenceConflict",
+  );
+  return result.data[0] ?? null;
+}
+
+export async function sendReceipt(job, plan, signal) {
+  const create = !job.document_id;
+  const operation = create ? "invoiceReceiptCreate" : "invoiceReceiptUpdate";
+  const type = create ? "InvoiceReceiptInsert" : "InvoiceReceiptUpdate";
+  const data = create
+    ? { ...plan.data, date: new Date().toISOString() }
+    : { documentId: job.document_id, status: 1 };
+  const result = await request(
+    job.company_id,
+    operation,
+    `mutation ReceiptWriteAK($companyId:Int!,$data:${type}!){
+    ${operation}(companyId:$companyId,data:$data){errors {field msg} data {${fields}}}
+  }`,
+    { data },
+    signal,
+  );
+  return result.data;
+}
+
+// Validate Moloni's own computation before closing a draft, including during recovery.
+export function verifyReceipt(job, plan, doc) {
+  const { data, billing: b } = plan;
+  requireValue(
+    positiveId(doc?.documentId) &&
+      (!job.document_id || doc.documentId === job.document_id) &&
+      doc.companyId === job.company_id &&
+      doc.ourReference === job.reference &&
+      doc.documentSetId === data.documentSetId &&
+      doc.customerId === data.customerId &&
+      !doc.nullified &&
+      [0, 1].includes(doc.status),
+    "documentMismatch",
+  );
+  if (b)
+    requireValue(
+      text(doc.entityVat) === text(b.vat) &&
+        text(doc.entityName) === b.name &&
+        text(doc.entityAddress) === b.address &&
+        text(doc.entityCity) === b.city &&
+        text(doc.entityZipCode) === b.zip_code,
+      "customerMismatch",
+    );
+  else requireValue(!text(doc.entityVat), "customerMismatch");
+  requireValue(
+    cents(doc.totalValue) === plan.total &&
+      doc.products?.length === data.products.length &&
+      doc.payments?.length === data.payments.length,
+    "totalMismatch",
+  );
+  for (const item of data.products) {
+    const line = doc.products.find((p) => p.ordering === item.ordering);
+    requireValue(
+      line &&
+        line.productId === item.productId &&
+        line.name === item.name &&
+        line.qty === item.qty &&
+        Math.abs(line.price - item.price) < 0.000001 &&
+        line.discount === 0 &&
+        !line.movedStock &&
+        text(line.exemptionReason) === text(item.exemptionReason) &&
+        (item.taxes.length
+          ? line.taxes?.length === 1 &&
+            line.taxes[0].taxId === item.taxes[0].taxId &&
+            line.taxes[0].value === item.taxes[0].value
+          : !line.taxes?.length),
+      "lineMismatch",
+    );
+  }
+  const keys = (payments) =>
+    payments
+      .map((p) => p.paymentMethodId + ":" + cents(p.value))
+      .sort()
+      .join(",");
+  requireValue(keys(doc.payments) === keys(data.payments), "totalMismatch");
+  if (doc.status === 1)
+    requireValue(
+      positiveId(doc.number) && text(doc.documentSetName),
+      "documentMismatch",
+    );
+}

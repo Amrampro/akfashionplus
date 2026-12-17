@@ -1,4 +1,5 @@
 import { db, stockTransaction as transaction } from "../config/database.js";
+import { issuedInvoice, queuePaidOrder } from "../services/moloniInvoices.service.js";
 import {
   lockVariants,
   reserveOrder,
@@ -255,6 +256,7 @@ async function applyGiftCardsToOrder({
      WHERE id = ?`,
     [paymentStatus, paymentStatus, committedPaid, paymentStatus, orderId],
   );
+  if (paymentStatus === "paid") await queuePaidOrder(connection, orderId);
 
   return {
     applied_cards: appliedCards,
@@ -669,7 +671,8 @@ export async function getOrder(req, res) {
     Order.listOrderHistory(order.id),
   ]);
 
-  return ok(res, { ...order, items, payments, history });
+  const invoice = req.user.role === "user" ? await issuedInvoice(order.id, req.user.id) : null;
+  return ok(res, { ...order, items, payments, history, invoice_number: invoice?.document_number ?? null });
 }
 
 export async function cancelPendingOrderPayment(req, res) {
@@ -854,6 +857,8 @@ export async function updateOrderAdmin(req, res) {
       }
     }
     await Order.updateOrderAdmin(order.id, payload, connection);
+    if (payload.payment_status === "paid" && order.payment_status !== "paid")
+      await queuePaidOrder(connection, order.id);
 
     if (payload.status && payload.status !== order.status) {
       await Order.insertStatusHistory(

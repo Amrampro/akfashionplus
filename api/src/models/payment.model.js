@@ -5,6 +5,7 @@ import {
 } from "../config/database.js";
 import { stripe } from "../config/stripe.js";
 import { lockOrder, updateStatus } from "./order.model.js";
+import { queuePaidOrder } from "../services/moloniInvoices.service.js";
 import {
   confirmReservations,
   transitionStock,
@@ -492,6 +493,113 @@ async function settleStripePayment(
        paid_at = COALESCE(paid_at, NOW()), paid_total_eur = total_eur WHERE id = ?`,
     [order.id],
   );
+  await queuePaidOrder(connection, order.id);
+}
+
+// The payment and its order are locked by lockStripePayment. A refund is
+// financial only: never return merchandise or release a rental here.
+async function applyStripeRefunds(
+  connection,
+  payment,
+  intent,
+  reversal = false,
+) {
+  if (!payment || !["succeeded", "refunded"].includes(payment.status)) return;
+  await connection.execute(
+    "UPDATE stripe_payment_refunds SET payment_id=? WHERE stripe_intent_id=? AND payment_id IS NULL",
+    [payment.id, intent],
+  );
+  const [[summary]] = await connection.execute(
+    `SELECT COUNT(*) AS n, SUM(IF(failed_at IS NULL,amount_eur,0)) AS amount
+     FROM stripe_payment_refunds WHERE payment_id=?`,
+    [payment.id],
+  );
+  if (!summary.n || (!summary.amount && !reversal)) return;
+  if (summary.amount > payment.amount_eur)
+    throw new Error("Refund exceeds payment");
+  const full = summary.amount === payment.amount_eur;
+  await connection.execute(
+    `UPDATE payments SET status=?,refunded_at=IF(?,COALESCE(refunded_at,NOW()),NULL) WHERE id=?`,
+    [full ? "refunded" : "succeeded", Number(full), payment.id],
+  );
+  if (payment.purpose === "gift_card_purchase" && summary.amount > 0) {
+    // Keep the balances intact for review, but prevent spending a refunded card.
+    await connection.execute(
+      "UPDATE gift_cards SET status='blocked' WHERE id=? AND status IN ('pending_payment','active','unassigned')",
+      [payment.gift_card_id],
+    );
+  }
+  if (!payment.order_id || payment.purpose !== "order") return;
+  const [[totals]] = await connection.execute(
+    `SELECT COALESCE(SUM(r.amount_eur),0) AS refunded FROM stripe_payment_refunds r
+     JOIN payments p ON p.id=r.payment_id WHERE p.order_id=? AND p.purpose='order' AND r.failed_at IS NULL`,
+    [payment.order_id],
+  );
+  await connection.execute(
+    `UPDATE orders SET refunded_total_eur=?,payment_status=CASE
+        WHEN total_eur=? THEN 'refunded' WHEN ?>0 THEN 'partially_refunded' ELSE 'paid' END
+     WHERE id=? AND payment_status IN ('paid','partially_refunded','refunded') AND total_eur>=?
+       AND (? OR refunded_total_eur<=?)`,
+    [
+      totals.refunded,
+      totals.refunded,
+      totals.refunded,
+      payment.order_id,
+      totals.refunded,
+      Number(reversal),
+      totals.refunded,
+    ],
+  );
+}
+
+export async function recordStripeRefund(refund) {
+  const intent =
+    typeof refund.payment_intent === "string"
+      ? refund.payment_intent
+      : refund.payment_intent?.id;
+  if (
+    !intent ||
+    !refund.id ||
+    refund.currency !== "eur" ||
+    !Number.isSafeInteger(refund.amount) ||
+    refund.amount <= 0 ||
+    !["succeeded", "failed"].includes(refund.status)
+  )
+    return;
+  await transaction(async (connection) => {
+    const { payment } = await lockStripePayment(connection, intent);
+    const [[prior]] = await connection.execute(
+      "SELECT stripe_intent_id,amount_eur,failed_at,payment_id FROM stripe_payment_refunds WHERE stripe_refund_id=? FOR UPDATE",
+      [refund.id],
+    );
+    if (prior) {
+      if (
+        prior.stripe_intent_id !== intent ||
+        prior.amount_eur !== refund.amount / 100
+      )
+        throw new Error("Refund identity mismatch");
+      if (prior.failed_at || refund.status === "succeeded") return;
+    }
+    // Checkout may attach the intent only after this signed notification.
+    await connection.execute(
+      `INSERT INTO stripe_payment_refunds(stripe_refund_id,stripe_intent_id,amount_eur,failed_at)
+       VALUES(?,?,?,IF(?,NOW(),NULL)) ON DUPLICATE KEY UPDATE
+       failed_at=IF(VALUES(failed_at) IS NULL,failed_at,COALESCE(failed_at,VALUES(failed_at)))`,
+      [
+        refund.id,
+        intent,
+        refund.amount / 100,
+        Number(refund.status === "failed"),
+      ],
+    );
+    if (payment)
+      await applyStripeRefunds(
+        connection,
+        payment,
+        intent,
+        !!prior?.payment_id,
+      );
+  });
 }
 
 export async function markStripePaymentSucceeded(paymentIntentId) {
@@ -501,6 +609,12 @@ export async function markStripePaymentSucceeded(paymentIntentId) {
       paymentIntentId,
     );
     await settleStripePayment(connection, order, payment, paymentIntentId);
+    if (payment && !["succeeded", "refunded"].includes(payment.status))
+      await applyStripeRefunds(
+        connection,
+        { ...payment, status: "succeeded" },
+        paymentIntentId,
+      );
   });
   return activatePaidGiftCard(paymentIntentId);
 }
@@ -551,6 +665,7 @@ export async function activatePaidGiftCard(paymentIntentId) {
      INNER JOIN gift_cards gc ON gc.id = p.gift_card_id
      WHERE p.stripe_payment_intent_id = :stripe_payment_intent_id
        AND p.purpose = 'gift_card_purchase'
+       AND p.status = 'succeeded'
        AND p.gift_card_id IS NOT NULL
      LIMIT 1`,
     { stripe_payment_intent_id: paymentIntentId },

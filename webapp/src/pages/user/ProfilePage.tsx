@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { get, put } from "../../services/api";
 import { useLanguage } from "../../hooks/useLanguage";
 
+import BillingForm from "../../components/BillingForm";
+
 type UserProfile = {
   id: number;
   role: string;
@@ -274,6 +276,7 @@ export default function ProfilePage({
           </div>
         </form>
       </section>
+      <BillingForm />
     </section>
   );
 }

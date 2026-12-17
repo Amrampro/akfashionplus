@@ -94,6 +94,7 @@ export function calculate(data) {
     const share = (amount) =>
       prorate(amount, next, weight) - prorate(amount, previous, weight);
     const net = line.base - share(discount);
+    line.net = net;
     line.tax = prorate(net, line.rate, 10000);
     tax += line.tax;
     line.cost = prorate(net + share(shipping), 100, line.quantity) / 10000;

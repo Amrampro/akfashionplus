@@ -81,6 +81,13 @@ export async function createOrder(payload, connection = db) {
       payload.customer_notes,
     ],
   );
+  // Both checkout paths use the same transaction. Never bill the gift recipient.
+  await connection.execute(
+    `INSERT INTO order_billing (order_id, name, country, vat, address, city, zip_code)
+     SELECT ?, name, country, vat, address, city, zip_code
+     FROM customer_billing WHERE user_id = ?`,
+    [result.insertId, payload.user_id],
+  );
   return result;
 }
 

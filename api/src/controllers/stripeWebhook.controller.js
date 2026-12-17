@@ -26,6 +26,15 @@ export async function handleStripeWebhook(req, res) {
   if (event.type === "payment_intent.succeeded") {
     await Webhook.markStripePaymentSucceeded(event.data.object.id);
   } else if (
+    [
+      "refund.created",
+      "refund.updated",
+      "refund.failed",
+      "charge.refund.updated",
+    ].includes(event.type)
+  ) {
+    await Webhook.recordStripeRefund(event.data.object);
+  } else if (
     event.type === "payment_intent.canceled" ||
     (event.type === "payment_intent.payment_failed" &&
       event.data.object.status === "canceled")
