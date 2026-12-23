@@ -99,8 +99,7 @@ test("SAF-T: no issuance, no email, wait for the new export, download once witho
           ]
         : [note];
     if (op === "generateSAFTXML") data = generated = true;
-    if (op === "getSAFTXMLToken")
-      data = { token: "temporary", path, filename: "test.xml" };
+    if (op === "getSAFTXMLToken") data = { token: "temporary", path };
     return Response.json({ data: { [op]: { data } } });
   });
   assert.equal(await diagnostic(["--generate=2025-11"]), false);
@@ -126,5 +125,14 @@ test("SAF-T: no issuance, no email, wait for the new export, download once witho
   calls.length = 0;
   assert.equal(await diagnostic(["--latest=2025-11"]), true);
   assert.deepEqual(calls[2], ["getSAFTXMLToken", { id: 2, path }]);
+  assert.equal(calls.length, 4);
+  calls.length = 0;
+  assert.equal(await diagnostic(["--generate=2025-11", "--link-path"]), false);
+  assert.equal(calls.length, 0);
+  assert.equal(await diagnostic(["--latest=2025-11", "--link-path"]), true);
+  assert.deepEqual(calls[2], [
+    "getSAFTXMLToken",
+    { id: 2, path: Buffer.from(path).toString("base64") },
+  ]);
   assert.equal(calls.length, 4);
 });
