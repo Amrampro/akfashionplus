@@ -10,7 +10,7 @@ import mysql from "mysql2/promise";
 
 // Existing installations only run pending increments, never the baseline again.
 const baseline = "commercial_014";
-const increments = ["commercial_015"];
+const increments = ["commercial_015", "commercial_016"];
 const version = increments.at(-1);
 const config = {
   host: process.env.DB_HOST || "localhost",

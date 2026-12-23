@@ -16,6 +16,7 @@ import {
   reconcile,
 } from "../src/services/moloniFiscal.service.js";
 import { invoiceConfig } from "../src/services/moloniInvoices.service.js";
+import { previewAutomaticProduct } from "../src/services/moloniEntities.service.js";
 import {
   isPortugueseConsumer,
   portugueseSaleRule,
@@ -443,9 +444,9 @@ async function inspect() {
   if (!validCompany || !key) return;
   if (!check(env.DB_NAME && env.DB_USER, "Base de donnees explicite")) return;
   const [markers] = await db.execute(
-    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015')",
+    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015','commercial_016')",
   );
-  if (!check(markers.length === 2, "Migrations commercial_014 et commercial_015")) return;
+  if (!check(markers.length === 3, "Migrations commercial_014 a commercial_016")) return;
   const [roles] = await db.execute(
     "SELECT role FROM commercial_role_permissions WHERE permission='moloni.manage'",
   );
@@ -462,6 +463,18 @@ async function inspect() {
   );
   if (!check(state?.enabled === 1, "Connexion active pour cette entreprise"))
     return;
+  const [[queue]] = await db.execute(
+    `SELECT COUNT(next_attempt_at) pending, COUNT(*)-COUNT(next_attempt_at) blocked
+     FROM moloni_product_queue WHERE company_id=?`,
+    [companyId],
+  );
+  console.log("[INFO] File produits : en attente", queue.pending, "bloques", queue.blocked);
+  for (const arg of process.argv.filter(a => a.startsWith("--product="))) {
+    const id = Number(arg.slice("--product=".length));
+    if (!check(Number.isSafeInteger(id) && id > 0, "Identifiant de variante")) return;
+    const { data, result } = await previewAutomaticProduct(companyId, id);
+    console.log(data ? "[OK]" : "[REVUE]", "Simulation AK-V-" + id, data?.action ?? result);
+  }
   const [jobs] = await db.execute(
     `SELECT mode,COUNT(*) n FROM moloni_order_invoices
     WHERE company_id=? AND phase IN ('pending','creating','finalizing') GROUP BY mode`,

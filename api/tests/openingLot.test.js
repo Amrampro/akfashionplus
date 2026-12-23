@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import mysql from "mysql2/promise";
 import { db } from "../src/config/database.js";
+import { processDueProduct } from "../src/services/moloniProductSync.service.js";
 import { listStock } from "../src/models/inventory.model.js";
 import {
   entityOperation,
@@ -87,6 +88,9 @@ test("invalid or missing evidence and automatic decisions are refused", async ()
 // Explicit opt-in; use only a new, random schema on the local test instance.
 const port = Number(process.env.AKF_TEST_DB_PORT);
 test("opening stock integration", { skip: !port }, async (t) => {
+  const previousEnv = process.env;
+  process.env = { ...previousEnv, MOLONI_COMPANY_ID: "1" };
+  t.after(() => { process.env = previousEnv; });
   const database = "akf_lot_test_" + randomBytes(8).toString("hex");
   const cfg = {
     host: "127.0.0.1",
@@ -159,14 +163,15 @@ test("opening stock integration", { skip: !port }, async (t) => {
       },
     });
   await t.test(
-    "deployment refuses missing baseline, backs up, applies only 015 and skips replay",
+    "deployment refuses missing baseline, backs up, applies 015 and 016 and skips replay",
     async () => {
       assert.throws(migration, /Missing commercial_014/);
       await pool.query(
         "INSERT INTO schema_migrations VALUES ('commercial_014')",
       );
-      assert.match(migration(), /Backup:.*\s+Applied: commercial_015/);
-      assert.match(migration(), /Already applied: commercial_015/);
+      assert.match(migration(), /Backup:.*\s+Applied: commercial_015\s+Applied: commercial_016/);
+      assert.match(migration(), /Already applied: commercial_016/);
+      assert.deepEqual((await pool.query("SELECT * FROM moloni_product_queue"))[0], []);
     },
   );
   const submit = (data) =>
@@ -253,6 +258,8 @@ test("opening stock integration", { skip: !port }, async (t) => {
       ]);
       assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
       assert.equal(await coveredByOpeningReview(pool, 1), true);
+      assert.deepEqual((await pool.query("SELECT variant_id FROM moloni_product_queue"))[0],
+        [{ variant_id: 1 }]);
       const [row] = await listStock();
       assert.deepEqual(
         [
@@ -423,6 +430,17 @@ test("opening stock integration", { skip: !port }, async (t) => {
         );
         assert.equal(result.result, "sync.m13Review");
       }
+      assert.equal(network.mock.callCount(), 0);
+      await pool.query(`
+        CREATE TABLE moloni_connections (company_id INT PRIMARY KEY,enabled INT);
+        INSERT INTO moloni_connections VALUES (1,1);
+        CREATE TABLE moloni_activity (company_id INT,kind TEXT,local_id INT,action TEXT,
+          actor_id INT,remote_id INT,document_state TEXT,document_number TEXT,error_code TEXT);
+        ALTER TABLE users ADD role TEXT, ADD status TEXT, ADD preferred_language TEXT;
+        CREATE TABLE notifications (user_id INT,type TEXT,title TEXT,message TEXT,data JSON);
+      `);
+      process.env.MOLONI_API_KEY = "apik:test:key";
+      assert.equal((await processDueProduct()).result, "sync.m13Review");
       assert.equal(network.mock.callCount(), 0);
       assert.equal(
         (await pool.query("SELECT * FROM moloni_entity_links"))[0].length,

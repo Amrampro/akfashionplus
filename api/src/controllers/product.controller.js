@@ -1,6 +1,7 @@
 import { uploadUrl } from "../utils/publicUrls.js";
 import { transaction } from "../config/database.js";
 import * as Product from "../models/product.model.js";
+import { queueProducts } from "../models/moloniProductQueue.model.js";
 import { created, fail, ok } from "../utils/apiResponse.js";
 import { toAoa } from "../utils/currency.js";
 
@@ -45,7 +46,8 @@ function defaultVariantFromProduct(body) {
     color_name: body.default_color_name || null,
     color_hex: body.default_color_hex || "#071846",
     barcode: null,
-    sale_price_eur: body.sale_price_eur ?? null,
+    // A generated variant inherits the product price until explicitly overridden.
+    sale_price_eur: null,
     rental_price_per_day_eur: body.rental_price_per_day_eur ?? null,
     rental_deposit_eur: body.rental_deposit_eur ?? 0,
     status: "active",
@@ -64,7 +66,6 @@ async function ensureActiveVariant(productId, body, connection) {
     ...product,
     ...body,
     sku: body.sku || product?.sku,
-    sale_price_eur: body.sale_price_eur ?? product?.sale_price_eur,
     rental_price_per_day_eur:
       body.rental_price_per_day_eur ?? product?.rental_price_per_day_eur,
     rental_deposit_eur: body.rental_deposit_eur ?? product?.rental_deposit_eur,
@@ -236,6 +237,7 @@ export async function createProduct(req, res) {
       }
     }
 
+    await queueProducts(connection, req.user.id, { productId: result.insertId });
     return { id: result.insertId };
   });
 
@@ -281,6 +283,7 @@ export async function updateProduct(req, res) {
     if (payload.status === "active") {
       await ensureActiveVariant(req.params.id, req.body, connection);
     }
+    await queueProducts(connection, req.user.id, { productId: req.params.id });
   });
   return ok(res, null, "Product updated");
 }
@@ -326,13 +329,21 @@ export async function deleteProduct(req, res) {
 
 export async function createVariant(req, res) {
   if (includesStock(req.body)) return readOnlyStock(req, res);
-  const result = await Product.createVariant(req.params.productId, req.body);
+  const result = await transaction(async (connection) => {
+    const variant = await Product.createVariant(req.params.productId, req.body, connection);
+    await queueProducts(connection, req.user.id, { variantId: variant.insertId });
+    return variant;
+  });
   return created(res, { id: result.insertId }, "Variant created");
 }
 
 export async function updateVariant(req, res) {
   if (includesStock(req.body)) return readOnlyStock(req, res);
-  await Product.updateVariant(req.params.variantId, req.body);
+  await transaction(async (connection) => {
+    const variantId = req.params.variantId;
+    if (await Product.updateVariant(variantId, req.body, connection))
+      await queueProducts(connection, req.user.id, { variantId });
+  });
   return ok(res, null, "Variant updated");
 }
 

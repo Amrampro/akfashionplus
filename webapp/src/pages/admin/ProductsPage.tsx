@@ -235,7 +235,7 @@ function formFromProduct(product: ProductDetails): ProductForm {
     condition_type: product.condition_type,
     sale_enabled: boolValue(product.sale_enabled),
     rental_enabled: boolValue(product.rental_enabled),
-    sale_price_eur: product.sale_price_eur
+    sale_price_eur: product.sale_price_eur != null
       ? String(product.sale_price_eur)
       : "",
     rental_price_per_day_eur: product.rental_price_per_day_eur
@@ -591,7 +591,7 @@ export default function ProductsPage({
       color_name: variant.color_name || "",
       color_hex: variant.color_hex || "#071846",
       barcode: variant.barcode || "",
-      sale_price_eur: variant.sale_price_eur
+      sale_price_eur: variant.sale_price_eur != null
         ? String(variant.sale_price_eur)
         : "",
       rental_price_per_day_eur: variant.rental_price_per_day_eur

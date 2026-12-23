@@ -360,7 +360,7 @@ export async function createVariant(productId, payload, connection = db) {
   return result;
 }
 
-export async function updateVariant(variantId, payload) {
+export async function updateVariant(variantId, payload, connection = db) {
   const allowed = [
     "sku",
     "size",
@@ -380,12 +380,13 @@ export async function updateVariant(variantId, payload) {
   const keys = Object.keys(data);
   if (!keys.length) return null;
 
-  return query(
+  const [result] = await connection.execute(
     `UPDATE product_variants
      SET ${keys.map((key) => `${key} = :${key}`).join(", ")}
      WHERE id = :id`,
     { id: variantId, ...data },
   );
+  return result;
 }
 
 export async function createImage(productId, payload, connection = db) {

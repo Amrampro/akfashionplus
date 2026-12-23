@@ -3,6 +3,7 @@ import { db } from "../config/database.js";
 import { coveredByOpeningReview, openingReviewChecks } from "../models/openingLot.model.js";
 import { checkCompany, moloniRequest, readList } from "./moloni.service.js";
 import { fiscalSettings } from "./moloniFiscal.service.js";
+import { portugueseSaleRule } from "./moloniReceipt.service.js";
 
 export const canWriteEntities = () =>
   process.env.MOLONI_ENTITY_WRITES_ENABLED === "true";
@@ -35,6 +36,7 @@ const sources = {
     active:
       "p.status='active' AND v.status='active' AND (p.sale_enabled=1 OR p.rental_enabled=1)",
     detail: `p.sku AS parentSku,v.sku,v.size,v.color_name,p.condition_type,p.sale_enabled,
+      q.change_id AS changeId,
       COALESCE(v.sale_price_eur,p.sale_price_eur) AS salePrice,
       COALESCE(v.rental_price_per_day_eur,p.rental_price_per_day_eur) AS rentalPrice`,
   },
@@ -45,13 +47,17 @@ export async function listEntities(companyId, kind, search, page, m13Only = fals
   const secondHand = "p.sale_enabled=1 AND p.condition_type='second_hand'";
   const [rows] = await db.execute(
     `SELECT ${s.id} AS id,${s.name} AS name,${s.description} AS description,
-     ${kind === "variant" ? "(" + secondHand + ") AS usedSale," : ""}
+     ${kind === "variant" ? `(${secondHand}) AS usedSale,
+      (p.sale_enabled=1 AND COALESCE(v.sale_price_eur,p.sale_price_eur,0)<=0) AS needsPrice,
+      q.attempts AS autoAttempts,q.last_error AS autoError,
+      UNIX_TIMESTAMP(q.next_attempt_at)*1000 AS autoRetryAt,` : ""}
      l.remote_id AS remoteId, UNIX_TIMESTAMP(l.synced_at)*1000 AS syncedAt
      FROM ${s.from} LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind=? AND l.local_id=${s.id}
+     ${kind === "variant" ? "LEFT JOIN moloni_product_queue q ON q.company_id=? AND q.variant_id=v.id" : ""}
      WHERE ${s.active} AND (LOCATE(?,${s.name}) OR LOCATE(?,${s.description}) OR ?='')
      ${m13Only && kind === "variant" ? "AND " + secondHand : ""}
      ORDER BY ${s.id} DESC LIMIT 13 OFFSET ${(page - 1) * 12}`,
-    [companyId, kind, search, search, search],
+    [companyId, kind, ...(kind === "variant" ? [companyId] : []), search, search, search],
   );
   const items = rows.slice(0, 12);
   const checks = await openingReviewChecks(db, items.filter(r => r.usedSale).map(r => r.id));
@@ -93,7 +99,12 @@ async function options(companyId, signal) {
   };
 }
 
-async function productData(connection, companyId, row, input, signal) {
+function defaultOption(choices, name) {
+  const matches = choices.filter((c) => c.name.trim().toLowerCase() === name);
+  return matches.length === 1 ? matches[0].id : null;
+}
+
+async function productData(connection, companyId, row, input, signal, automatic, remote) {
   const settings = await fiscalSettings(companyId, connection);
   const { catalog, draft } = settings;
   const item = !row.sale_enabled
@@ -102,6 +113,12 @@ async function productData(connection, companyId, row, input, signal) {
       ? "sale"
       : "second_hand";
   const rule = draft["PT." + item];
+  if (automatic && (
+    !settings.savedAt ||
+    settings.revision !== Number(process.env.MOLONI_INVOICE_FISCAL_REVISION) ||
+    draft.priceBasis !== "inclusive" ||
+    !portugueseSaleRule(catalog, draft, item)
+  )) return error("sync.pricing");
   if (item === "second_hand" && (catalog?.zone !== "PT" || rule !== "exempt:M13"))
     return error("sync.pricing");
   const vat = catalog?.vat.find((t) => "vat:" + t.id === rule);
@@ -116,7 +133,13 @@ async function productData(connection, companyId, row, input, signal) {
     return error("sync.pricing");
   const opts = await options(companyId, signal);
   if (opts.result) return opts;
-  const { categoryId, unitId } = input;
+  // Keep the existing classification. Never select an arbitrary first entry.
+  const categoryId = !automatic ? input.categoryId : remote
+    ? remote.productCategoryId
+    : defaultOption(opts.data.categories, "categoria de produto predefinida");
+  const unitId = !automatic ? input.unitId : remote
+    ? remote.measurementUnitId
+    : defaultOption(opts.data.units, "unidade");
   if (
     !opts.data.categories.some((c) => c.id === categoryId) ||
     !opts.data.units.some((c) => c.id === unitId)
@@ -252,35 +275,40 @@ function equivalent(existing, data) {
   });
 }
 
-async function synchronize(connection, companyId, actor, input, write, signal) {
+async function synchronize(connection, companyId, actor, input, write, signal, job = null) {
   const { kind, id } = input;
   const spec = specs[kind],
     s = sources[kind];
   const [[row]] = await connection.execute(
     `SELECT ${s.id} AS id,${s.name} AS name,${s.detail},l.remote_id AS remoteId
      FROM ${s.from} LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind=? AND l.local_id=${s.id}
+     ${kind === "variant" ? "LEFT JOIN moloni_product_queue q ON q.company_id=? AND q.variant_id=v.id" : ""}
      WHERE ${s.active} AND ${s.id}=?`,
-    [companyId, kind, id],
+    [companyId, kind, ...(kind === "variant" ? [companyId] : []), id],
   );
-  if (!row) return error("sync.missing");
+  if (!row || (job && !row.sale_enabled)) return error("sync.missing");
+  if (job && write && row.changeId !== job.changeId) return error("fiscal.stale");
+  if (job && !["new", "second_hand"].includes(row.condition_type))
+    return error("sync.pricing");
   const usedSale = kind === "variant" && row.sale_enabled && row.condition_type === "second_hand";
   if (usedSale && !(await coveredByOpeningReview(connection, id)))
     return error("sync.m13Review");
+  if (job && !(row.salePrice > 0)) return error("sync.zeroPrice");
   const company = await checkCompany(signal, false);
   if (company.result) return company;
   if (company.data.companyId !== companyId) return error("mismatch");
-  const prepared =
-    kind !== "variant"
-      ? await partyData(row, kind, signal)
-      : await productData(connection, companyId, row, input, signal);
-  if (prepared.result) return prepared;
-  const data = prepared.data;
-  const found = await lookup(spec, companyId, spec.key, data[spec.key], signal);
+  const party = kind === "variant" ? null : await partyData(row, kind, signal);
+  if (party?.result) return party;
+  const key = party ? party.data[spec.key] : "AK-V-" + id;
+  const found = await lookup(spec, companyId, spec.key, key, signal);
   if (found.result) return found;
   const remote = found.data;
   const idKey = spec.entity + "Id";
   let remoteId = remote?.[idKey];
   if (row.remoteId && row.remoteId !== remoteId) return conflict();
+  const prepared = party ?? await productData(connection, companyId, row, input, signal, job, remote);
+  if (prepared.result) return prepared;
+  const data = prepared.data;
   if (kind !== "variant") {
     if (remote?.vat && remote.vat !== data.vat) return conflict();
   } else if (
@@ -291,6 +319,10 @@ async function synchronize(connection, companyId, actor, input, write, signal) {
   )
     return conflict();
   const same = remote && equivalent(remote, data);
+  if (job && remote && (data.taxes
+    ? !equivalent(remote, { taxes: data.taxes })
+    : remote.exemptionReason !== data.exemptionReason || remote.taxes?.length))
+    return conflict();
   // An unrelated record may already own the reference. Never overwrite it.
   if (remote && !row.remoteId && !same) return conflict();
   const action = !remote
@@ -300,7 +332,7 @@ async function synchronize(connection, companyId, actor, input, write, signal) {
         ? "unchanged"
         : "link"
       : "update";
-  const signature = createHmac("sha256", process.env.JWT_SECRET)
+  const signature = job ? null : createHmac("sha256", process.env.JWT_SECRET)
     .update(
       JSON.stringify([
         "moloni-entity",
@@ -326,7 +358,7 @@ async function synchronize(connection, companyId, actor, input, write, signal) {
         exemption: data.exemptionReason,
       },
     };
-  if (input.signature !== signature) return error("fiscal.stale");
+  if (!job && input.signature !== signature) return error("fiscal.stale");
   // Never transmit a tax ID or email for preview. Check for records outside
   // the AK reference namespace only after the administrator has confirmed.
   if (kind !== "variant" && (action === "create" || action === "update")) {
@@ -345,6 +377,19 @@ async function synchronize(connection, companyId, actor, input, write, signal) {
   // Stock may have changed while awaiting the remote catalogue and product.
   if (usedSale && !(await coveredByOpeningReview(connection, id)))
     return error("sync.m13Review");
+  if (job) {
+    const [[current]] = await connection.execute(
+      `SELECT 1 FROM moloni_product_queue q
+       JOIN product_variants v ON v.id=q.variant_id
+       JOIN products p ON p.id=v.product_id
+       JOIN moloni_fiscal_settings f ON f.company_id=q.company_id
+       WHERE q.company_id=? AND q.variant_id=? AND q.change_id=?
+         AND p.status='active' AND v.status='active' AND p.sale_enabled=1
+         AND f.saved_at IS NOT NULL AND f.revision=?`,
+      [companyId, id, job.changeId, Number(process.env.MOLONI_INVOICE_FISCAL_REVISION)],
+    );
+    if (!current) return error("fiscal.stale");
+  }
   if (action === "create" || action === "update") {
     const creating = action === "create";
     const op = spec.entity + (creating ? "Create" : "Update");
@@ -387,7 +432,24 @@ async function synchronize(connection, companyId, actor, input, write, signal) {
       [companyId, kind, id, remoteId, actor],
     );
   }
+  if (row.changeId)
+    await connection.execute(
+      "DELETE FROM moloni_product_queue WHERE company_id=? AND variant_id=? AND change_id=?",
+      [companyId, id, row.changeId],
+    );
   return { data: { action, remoteId } };
+}
+
+// Only the internal worker can supply a queued change instead of a signed preview.
+export function syncQueuedProduct(connection, companyId, job, signal) {
+  return synchronize(connection, companyId, job.actor,
+    { kind: "variant", id: job.id }, true, signal, job);
+}
+
+export function previewAutomaticProduct(companyId, id) {
+  return withMoloniConnection(companyId, false, (connection, signal) =>
+    synchronize(connection, companyId, null, { kind: "variant", id }, false, signal, { id }),
+  );
 }
 
 export async function entityOperation(companyId, actor, input, operation) {

@@ -19,6 +19,10 @@ type Entry = Choice & {
   description: string;
   remoteId: number | null;
   syncedAt: number | null;
+  needsPrice?: number;
+  autoAttempts?: number | null;
+  autoError?: string | null;
+  autoRetryAt?: number | null;
   m13?: { lotId: number | null; blockers: string[] };
 };
 type Options = { categories: Choice[]; units: Choice[] };
@@ -262,6 +266,29 @@ export default function MoloniEntitiesPanel({
             <small>
               #{row.id} · {row.description}
             </small>
+            {(!!row.needsPrice || row.autoAttempts != null) && (
+              <div
+                className={"ak-m13" + (row.needsPrice || !row.autoRetryAt ? " is-blocked" : "")}
+              >
+                <strong>
+                  {row.needsPrice || !row.autoRetryAt ? (
+                    <CircleAlert size={15} />
+                  ) : (
+                    <RefreshCw size={15} />
+                  )}
+                  {row.needsPrice
+                    ? label("zeroPrice")
+                    : !row.autoRetryAt
+                      ? label("autoBlocked")
+                      : row.autoAttempts
+                        ? label("autoRetry") + " " + dates.format(row.autoRetryAt)
+                        : label("autoPending")}
+                </strong>
+                {!row.needsPrice && row.autoError && row.autoError !== "sync.m13Review" && (
+                  <small>{t["moloni." + row.autoError] || t["moloni.unavailable"]}</small>
+                )}
+              </div>
+            )}
             {row.m13 && (
               <div
                 className={

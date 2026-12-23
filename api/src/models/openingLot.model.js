@@ -1,4 +1,5 @@
 import { query, stockTransaction } from "../config/database.js";
+import { queueProducts } from "./moloniProductQueue.model.js";
 import { attachDocument } from "../services/commercialDocuments.service.js";
 import { decimal, integer, text } from "../services/purchase.service.js";
 import { writeAudit } from "../services/audit.service.js";
@@ -251,6 +252,8 @@ export function validateEvidence(id, data, actor) {
       },
       c,
     );
+    if (decision === "m13")
+      await queueProducts(c, actor.userId, { variantId: integer(data.variant_id) });
     return { review_status: decision };
   });
 }
