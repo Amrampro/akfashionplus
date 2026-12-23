@@ -116,11 +116,11 @@ const generate =
 const tokenQuery =
   "query ExportTokenAK($id:Int!, $path:String!){getSAFTXMLToken(companyId:$id,path:$path){errors{field msg} data{token path}}}";
 
-// Classify notification metadata without printing names, file paths or URLs.
+// Moloni ON publishes the actual XML location in extraParams.fullPath, not
+// necessarily in path. The token query expects its base64 representation.
 function reference(note) {
   const paths = new Set();
-  const xml = new Set();
-  function visit(key, value, depth = 0) {
+  function visit(value, depth = 0) {
     if (!value || depth > 4) return;
     if (typeof value === "string" && /^[{[]/.test(value.trim())) {
       try {
@@ -130,81 +130,20 @@ function reference(note) {
       }
     }
     if (typeof value === "object") {
-      for (const [k, v] of Object.entries(value)) visit(k, v, depth + 1);
-      return;
+      for (const nested of Object.values(value)) visit(nested, depth + 1);
+    } else if (
+      typeof value === "string" &&
+      value.startsWith("/privateassets/") &&
+      value.endsWith(".xml") &&
+      !/[?#]|:\/\/|\.\./.test(value)
+    ) {
+      paths.add(value);
     }
-    if (typeof value !== "string") return;
-    const label =
-      /^(file|request|requestType|path|fullPath|filePath|name|fileName|type|download|url|token|link|titleParams|extraParams|folder|directory|id|key|extension|fileUrl|hash|dateStart|dateEnd)$/i.test(
-        key,
-      )
-        ? key
-        : "autre";
-    const kind = value.startsWith("/privateassets/")
-      ? "media"
-      : value.includes("://")
-        ? "url"
-        : value.includes("/")
-          ? "relatif"
-          : "simple";
-    console.log(
-      "[INFO] Meta",
-      label,
-      kind,
-      /\.xml$/i.test(value) ? "xml" : "-",
-    );
-    if (/[?#]|:\/\/|\.\./.test(value)) return;
-    if (/^(path|fullPath|filePath)$/i.test(key)) paths.add(value);
-    if (/\.xml$/i.test(value)) xml.add(value);
   }
-  visit("path", note.path);
-  visit("extraParams", note.extraParams);
-  visit("titleParams", note.titleParams);
-  const files = [...xml].filter((v) => v.includes("/"));
-  if (files.length === 1) return files[0];
-  if (paths.size === 1) return [...paths][0];
-  if (xml.size === 1) return [...xml][0];
-}
-
-// Keep error details specific to this probe. Production clients only receive
-// the generic error from moloniRequest.
-async function tokenForExport(id, path, signal) {
-  const response = await fetch("https://api.molonion.pt/v1", {
-    method: "POST",
-    redirect: "error",
-    signal,
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: "Bearer " + process.env.MOLONI_API_KEY.trim(),
-    },
-    body: JSON.stringify({ query: tokenQuery, variables: { id, path } }),
-  });
-  console.log("[INFO] Jeton HTTP", response.status);
-  ensure(response.ok);
-  const body = await response.json();
-  const result = body.data?.getSAFTXMLToken;
-  const errors = [...(body.errors || []), ...(result?.errors || [])];
-  for (const e of errors) {
-    const msg = String(e.msg || e.message || "");
-    const words = msg.match(
-      /\b(?:expired|subscription|access|denied|permissions?|not|found|allowed|company|file|token|invalid|missing|path|valid|required|type|field|query|schema|argument|exists?|user|logged|forbidden|unavailable|authorized|error|internal|format|ficheiro|caminho|erro|expirado|subscricao|nao|existe|SAFT|XML|getSAFTXMLToken|getXMLToken|XMLTokenRead|XMLToken|companyId|filename|fullPath|request|empty|nullable|null|return|value|must|base64|encoded|encoding|string|instead|deprecated|obsolete|unsupported|undefined|failed|validation|denied|unrecognized|invalidargument|use|failed|mandatory|cannot|disabled|errors|resolve|data|response|resolver|forbidden|authentication|API|mutation|variable|provided|available|blocked|incorrect|does|match|length|greater|less|than|specific|model|contains|characters|parameter)\b/gi,
-    );
-    const field =
-      /^(?:companyId|path|request|fullPath|user|subscription|token|file|general|auth|permission)$/i.test(
-        e.field,
-      )
-        ? e.field
-        : "-";
-    console.log(
-      "[INFO] Refus",
-      body.errors?.includes(e) ? "GraphQL" : "Moloni",
-      field,
-      words?.slice(0, 22).join(" ") || "non classe",
-      /^\d{1,5}$/.test(e.code) ? e.code : "-",
-    );
-  }
-  ensure(!errors.length && result?.data);
-  return result.data;
+  visit(note.path);
+  visit(note.extraParams);
+  ensure(paths.size === 1);
+  return Buffer.from([...paths][0]).toString("base64");
 }
 
 export async function diagnostic(args) {
@@ -214,12 +153,7 @@ export async function diagnostic(args) {
     console.log("[OK] Emission off");
     stage = "utiliser --read=AAAA-MM, --latest=AAAA-MM ou --generate=AAAA-MM";
     const arg = args[0]?.match(/^--(generate|read|latest)=(\d{4}-\d{2})$/);
-    const encoded = args[1] === "--link-path";
-    ensure(
-      arg &&
-        (args.length === 1 ||
-          (args.length === 2 && encoded && arg[1] === "latest")),
-    );
+    ensure(arg && args.length === 1);
     stage = "mois complet requis";
     const range = monthRange(arg[2]);
     console.log("[INFO] Lisbonne", range.start, range.end);
@@ -261,7 +195,7 @@ export async function diagnostic(args) {
       const candidates = list.filter(
         (n) =>
           n.notificationId > baseline &&
-          (!n.company || n.company.companyId === id) &&
+          n.company?.companyId === id &&
           /saf[-_ ]?t/i.test(
             [n.title, n.path, n.titleParams, n.extraParams].join(" "),
           ),
@@ -287,35 +221,12 @@ export async function diagnostic(args) {
           matches.length === 1 ||
           (!matches.length && candidates.length === 1),
       );
-      const note = latest
-        ? candidates.find((n) => n.company?.companyId === id)
-        : (matches[0] ?? candidates[0]);
-      ensure(note);
-      console.log(
-        "[OK] Notification SAF-T, entreprise identifiee",
-        !!note.company,
-        "chemin",
-        !!note.path,
-        "dates",
-        !!matches.length,
-      );
-      stage = "chemin absent";
+      const note = latest ? candidates[0] : (matches[0] ?? candidates[0]);
+      console.log("[OK] Notification SAF-T de l'entreprise");
+      stage = "reference XML absente ou ambigue";
       const path = reference(note);
-      ensure(path && !/[?#]|:\/\/|\.\./.test(path));
-      stage = "getSAFTXMLToken";
-      // The Moloni ON download link represents the notification's fullPath
-      // in base64. Only use this form for an explicit re-read of that file.
-      if (encoded)
-        ensure(path.startsWith("/privateassets/") && path.endsWith(".xml"));
-      const ref = await tokenForExport(
-        id,
-        encoded ? Buffer.from(path).toString("base64") : path,
-        signal,
-      );
-      console.log(
-        "[OK] Jeton XML temporaire, chemin media",
-        ref.path?.startsWith("/privateassets/"),
-      );
+      const ref = await request("getSAFTXMLToken", tokenQuery, { id, path });
+      console.log("[OK] Jeton XML temporaire");
       stage = "telechargement";
       const file = await download(ref, signal);
       console.log("[OK] Transfert XML en memoire");

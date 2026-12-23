@@ -112,7 +112,7 @@ test("SAF-T: no issuance, no email, wait for the new export, download once witho
     ["notifications", {}],
     ["generateSAFTXML", { id: 2, options: range.options }],
     ["notifications", {}],
-    ["getSAFTXMLToken", { id: 2, path }],
+    ["getSAFTXMLToken", { id: 2, path: Buffer.from(path).toString("base64") }],
     ["media", "https://mediaapi.moloni.org", path, "error", false],
   ]);
   calls.length = 0;
@@ -124,12 +124,6 @@ test("SAF-T: no issuance, no email, wait for the new export, download once witho
   nested = true;
   calls.length = 0;
   assert.equal(await diagnostic(["--latest=2025-11"]), true);
-  assert.deepEqual(calls[2], ["getSAFTXMLToken", { id: 2, path }]);
-  assert.equal(calls.length, 4);
-  calls.length = 0;
-  assert.equal(await diagnostic(["--generate=2025-11", "--link-path"]), false);
-  assert.equal(calls.length, 0);
-  assert.equal(await diagnostic(["--latest=2025-11", "--link-path"]), true);
   assert.deepEqual(calls[2], [
     "getSAFTXMLToken",
     { id: 2, path: Buffer.from(path).toString("base64") },
