@@ -7,6 +7,7 @@
     "start": "node src/server.js",
     "db:migrate": "node scripts/migrate.mjs",
     "moloni:check": "node scripts/check-moloni.mjs",
+    "moloni:saft": "node scripts/check-moloni-saft.mjs",
     "dev": "nodemon src/server.js",
     "format": "prettier --write \"src/**/*.js\""
   },
@@ -24,6 +25,7 @@
     "mysql2": "^3.23.3",
     "nodemailer": "^10.0.13",
     "pdfkit": "^0.20.2",
+    "saxes": "^5.0.1",
     "stripe": "^22.4.0",
     "yazl": "^3.3.1"
   },
