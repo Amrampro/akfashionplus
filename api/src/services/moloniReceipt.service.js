@@ -1,5 +1,6 @@
 import {
   checkCompany,
+  firstIssueDate,
   issueApproved,
   moloniRequest,
 } from "./moloni.service.js";
@@ -14,8 +15,20 @@ const positiveId = (n) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
 const cents = (v) => (typeof v === "number" ? Math.round(v * 100) : NaN);
 const text = (v) => (v ?? "").trim();
 
-function invoiceLine(item, ordering, country, { catalog, draft }) {
-  const rule = draft[country + "." + item.kind];
+// The approved mapping is limited to this company's Portuguese catalogue.
+export function portugueseSaleRule(catalog, draft, kind) {
+  if (catalog?.zone !== "PT") return false;
+  const rule = draft["PT." + kind];
+  if (kind === "sale")
+    return catalog.vat.some((t) => "vat:" + t.id === rule && t.value === 23);
+  return kind === "second_hand" && rule === "exempt:M13" &&
+    catalog.exemptions.some((t) => t.code === "M13");
+}
+
+function invoiceLine(item, ordering, { catalog, draft }) {
+  const rule = draft["PT." + item.kind];
+  if (item.kind === "sale" || item.kind === "second_hand")
+    requireValue(portugueseSaleRule(catalog, draft, item.kind), "taxRule");
   const vat = catalog.vat.find((t) => "vat:" + t.id === rule);
   const exempt = catalog.exemptions.find((t) => "exempt:" + t.code === rule);
   requireValue(vat || exempt, "taxRule");
@@ -76,11 +89,11 @@ export async function receiptPlan(connection, job) {
     "payment",
   );
   requireValue(!order.discount_total_eur, "specialCase");
-  const country =
-    order.fulfillment_type === "delivery"
-      ? order.shipping_country_code
-      : order.branchCountry || process.env.MOLONI_PICKUP_COUNTRY;
-  requireValue(country === "PT" || country === "AO", "destination");
+  // A missing pickup location must not turn a foreign order into a PT sale.
+  const domestic =
+    (order.fulfillment_type === "delivery" && order.shipping_country_code === "PT") ||
+    (order.fulfillment_type === "pickup" && order.branchCountry === "PT");
+  requireValue(domestic, "destination");
   const settings = await fiscalSettings(companyId, connection);
   const { catalog, draft } = settings;
   requireValue(
@@ -91,6 +104,7 @@ export async function receiptPlan(connection, job) {
         Number(process.env.MOLONI_INVOICE_FISCAL_REVISION),
     "fiscalRevision",
   );
+  requireValue(catalog.zone === "PT", "destination");
   const documentSetId = Number(draft["series.FR"]);
   requireValue(
     catalog.series.FR.some((s) => s.id === documentSetId && s.active),
@@ -102,6 +116,7 @@ export async function receiptPlan(connection, job) {
      AND l.local_id=? WHERE b.order_id=?`,
     [companyId, order.user_id, orderId],
   );
+  requireValue(!billing || billing.country === "PT", "destination");
   const customerId = billing
     ? billing.customerId
     : Number(process.env.MOLONI_CONSUMER_CUSTOMER_ID);
@@ -186,6 +201,11 @@ export async function receiptPlan(connection, job) {
       service("gift", "Oferta · " + name, i.qty, i.price, i.total);
     } else {
       requireValue(i.item_type === "purchase" && !i.giftStatus, "specialCase");
+      requireValue(["new", "second_hand"].includes(i.condition_type), "specialCase");
+      // The product condition alone does not establish eligibility for M13.
+      // Allow review in a draft but never automatically issue on that basis.
+      if (i.condition_type === "second_hand")
+        requireValue(job.mode === "draft", "specialCase");
       items.push({
         ...i,
         kind: i.condition_type === "new" ? "sale" : "second_hand",
@@ -203,7 +223,7 @@ export async function receiptPlan(connection, job) {
     );
   }
   const products = items.map((item, index) =>
-    invoiceLine(item, index + 1, country, settings),
+    invoiceLine(item, index + 1, settings),
   );
   const [paid] = await connection.execute(
     `SELECT method,SUM(amount_eur) AS amount FROM payments
@@ -229,7 +249,7 @@ export async function receiptPlan(connection, job) {
     total: cents(order.total_eur),
     userId: order.user_id,
     variants: items.map((i) => i.variantId ?? null),
-    destination: country,
+    destination: "PT",
     data: {
       ourReference: job.reference,
       documentSetId,
@@ -241,7 +261,7 @@ export async function receiptPlan(connection, job) {
   };
 }
 
-const fields = `documentId companyId documentSetId documentSetName number ourReference
+const fields = `documentId companyId documentSetId documentSetName number ourReference date
   status nullified totalValue customerId entityName entityVat entityAddress entityCity entityZipCode
   products { productId ordering name qty price discount exemptionReason movedStock taxes { taxId value } }
   payments { paymentMethodId value }`;
@@ -281,6 +301,12 @@ export async function checkDocumentSeries(id, documentSetId, apiCode, signal) {
   );
 }
 
+export function isPortugueseConsumer(c) {
+  return positiveId(c?.customerId) && c.visible === 1 && c.isDefault === true &&
+    c.country?.iso3166_1?.toUpperCase() === "PT" &&
+    (c.vat === null || (typeof c.vat === "string" && !c.vat.trim()));
+}
+
 export async function checkReceiptAccount(job, plan, signal) {
   const id = job.company_id;
   const { documentSetId, customerId } = plan.data;
@@ -307,7 +333,7 @@ export async function checkReceiptAccount(job, plan, signal) {
           text(c.city) === b.city &&
           text(c.zipCode) === b.zip_code &&
           c.country?.iso3166_1?.toUpperCase() === b.country
-        : c.isDefault === true && !text(c.vat)),
+        : isPortugueseConsumer(c)),
     "customerMismatch",
   );
   const services = new Set(
@@ -377,6 +403,11 @@ export async function findReceipt(job, signal) {
 
 export async function sendReceipt(job, plan, signal) {
   const create = !job.document_id;
+  if (!create || job.mode === "issue")
+    requireValue(
+      job.mode === "issue" && issueApproved(job.company_id, job.fiscal_revision),
+      "approval",
+    );
   const operation = create ? "invoiceReceiptCreate" : "invoiceReceiptUpdate";
   const type = create ? "InvoiceReceiptInsert" : "InvoiceReceiptUpdate";
   const data = create
@@ -408,6 +439,15 @@ export function verifyReceipt(job, plan, doc) {
       [0, 1].includes(doc.status),
     "documentMismatch",
   );
+  // Re-read the issue date even for a draft recovered after a restart.
+  if (job.mode === "issue" && doc.status === 0)
+    requireValue(
+      typeof doc.date === "string" &&
+        /^\d{4}-\d{2}-\d{2}(?:T| |$)/.test(doc.date) &&
+        doc.date.slice(0, 10) >= firstIssueDate &&
+        Number.isFinite(Date.parse(doc.date)),
+      "documentMismatch",
+    );
   if (b)
     requireValue(
       text(doc.entityVat) === text(b.vat) &&

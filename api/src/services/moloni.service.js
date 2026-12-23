@@ -46,8 +46,18 @@ export function moloniConfig() {
   return { companyId, keyStatus };
 }
 
+// Midnight in Lisbon on 1 January 2027 is 00:00 UTC, regardless of the host TZ.
+// The earlier date registered for AKF2027 is not permission to issue documents.
+export const firstIssueDate = "2027-01-01";
+const firstIssueTime = Date.parse(firstIssueDate + "T00:00:00Z");
+
+export function issuanceOpen() {
+  return Date.now() >= firstIssueTime;
+}
+
 export function issueApproved(companyId, revision) {
   return (
+    issuanceOpen() &&
     !!companyId &&
     revision > 0 &&
     process.env.MOLONI_ISSUE_APPROVAL === companyId + ":" + revision
@@ -62,6 +72,14 @@ function failure(status) {
 }
 
 export async function moloniRequest(operation, query, variables, signal) {
+  // Last line of defence for fiscal writes. Reads, entities and explicit drafts
+  // are not fiscal issuance. A missing status must never bypass the date gate.
+  if (
+    /^(invoice|invoiceReceipt|receipt|creditNote)(Create|Update)$/.test(operation) &&
+    variables?.data?.status !== 0 &&
+    (process.env.MOLONI_INVOICE_MODE !== "issue" || !issuanceOpen())
+  )
+    return { result: "paused" };
   const response = await fetch("https://api.molonion.pt/v1", {
     method: "POST",
     redirect: "error",
@@ -95,6 +113,16 @@ export async function moloniRequest(operation, query, variables, signal) {
       )
     )
       return { result: "unauthorized" };
+    // The general list can say "add one" even when per-type lists have rows.
+    if (
+      operation === "documentSets" &&
+      variables?.page === 1 &&
+      !body.errors?.length &&
+      errors.length === 1 &&
+      /not found|no (document sets|series|results)|not configured|add one\b/i.test(errors[0]?.msg) &&
+      !/subscription|licen[cs]|permission|access|denied|forbidden|not allowed|trial|upgrade|token|unauthori[sz]ed|api key/i.test(errors[0].msg)
+    )
+      return { result: "rejected", checkSeriesByType: true };
     return { result: "rejected" };
   }
   if (!payload?.data) return { result: "unavailable" };
@@ -175,6 +203,78 @@ export async function readList(operation, companyId, signal) {
   return { result: "unavailable" };
 }
 
+// A set can appear under multiple types. Only its detailed record provides
+// the registered AT states; membership in a list is not proof of activation.
+async function readSeriesByType(companyId, signal) {
+  const types = await moloniRequest(
+    "documentTypes",
+    "query TypesAK { documentTypes { data { documentTypeId apiCode } } }",
+    {},
+    signal,
+  );
+  if (types.result) return types;
+  const codes = [
+    "invoice", "invoiceReceipt", "receipt", "creditNote", "supplierInvoice",
+  ];
+  if (!Array.isArray(types.data)) return { result: "unavailable" };
+  const ids = codes.map((code) => {
+    const matches = types.data.filter((t) => t?.apiCode === code);
+    return matches.length === 1 ? matches[0].documentTypeId : null;
+  });
+  if (
+    ids.some((id) => !Number.isInteger(id) || id < 1) ||
+    new Set(ids).size !== codes.length
+  )
+    return { result: "unavailable" };
+  const query = `query SeriesTypeAK($id:Int!, $typeId:Int!) {
+    documentSetsForDocument(companyId:$id, documentTypeId:$typeId) {
+      errors { field msg } data { documentSetId }
+    }
+  }`;
+  const setIds = new Set();
+  for (const typeId of ids) {
+    const part = await moloniRequest(
+      "documentSetsForDocument",
+      query,
+      { id: companyId, typeId },
+      signal,
+    );
+    if (part.result) return part;
+    if (!Array.isArray(part.data)) return { result: "rejected" };
+    for (const row of part.data) {
+      if (!Number.isSafeInteger(row?.documentSetId) || row.documentSetId < 1)
+        return { result: "rejected" };
+      setIds.add(row.documentSetId);
+    }
+  }
+  if (!setIds.size) return { data: [], confirmedEmpty: true };
+  const detail = `query SeriesDetailAK($id:Int!, $setId:Int!) {
+    documentSet(companyId:$id, documentSetId:$setId) {
+      errors { field msg } data { ${fiscalLists.documentSets} }
+    }
+  }`;
+  const data = [];
+  for (const setId of setIds) {
+    const part = await moloniRequest("documentSet", detail, { id: companyId, setId }, signal);
+    if (part.result) return part;
+    const set = part.data;
+    if (set.companyId !== companyId || set.documentSetId !== setId)
+      return { result: "mismatch" };
+    if (!Array.isArray(set.documentTypes) || !set.documentTypes.length)
+      return { result: "unavailable" };
+    const keys = set.documentTypes.map((row) => row?.documentType?.apiCode);
+    if (keys.some((key) => !key) || new Set(keys).size !== keys.length)
+      return { result: "unavailable" };
+    data.push(set);
+  }
+  return { data };
+}
+
+// Moloni returns "PT" for the company and "pt" for its taxes.
+// Preserve the complete zone code, including regional suffixes.
+const zoneCode = (value) =>
+  typeof value === "string" ? value.trim().toUpperCase() : "";
+
 export async function readMoloniFiscalData() {
   const signal = AbortSignal.timeout(15000);
   try {
@@ -182,23 +282,31 @@ export async function readMoloniFiscalData() {
     if (company.result) return company;
     const { companyId, name, fiscalZone } = company.data;
     if (
-      !fiscalZone?.fiscalZone ||
+      !zoneCode(fiscalZone?.fiscalZone) ||
       !Array.isArray(fiscalZone.fiscalZoneFinanceTypes)
     )
       return { result: "noFiscalZone" };
-    const [sets, payments, taxes] = await Promise.all(
+    const [listed, payments, taxes] = await Promise.all(
       Object.keys(fiscalLists).map((key) => readList(key, companyId, signal)),
     );
-    const error = [sets, payments, taxes].find((part) => part.result);
-    if (error) return error;
+    if (payments.result) return payments;
+    if (taxes.result) return taxes;
+    const sets = listed.checkSeriesByType
+      ? await readSeriesByType(companyId, signal)
+      : listed;
+    if (sets.result) return sets;
     return {
       data: {
         companyId,
         name,
-        fiscalZone,
+        fiscalZone: { ...fiscalZone, fiscalZone: zoneCode(fiscalZone.fiscalZone) },
         sets: sets.data,
+        seriesConfirmedEmpty: sets.confirmedEmpty === true,
         payments: payments.data,
-        taxes: taxes.data,
+        taxes: taxes.data.map((tax) => ({
+          ...tax,
+          fiscalZone: zoneCode(tax?.fiscalZone),
+        })),
       },
     };
   } catch {

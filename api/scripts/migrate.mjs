@@ -8,9 +8,10 @@ import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import mysql from "mysql2/promise";
 
-// Only the cumulative commercial migration is managed here, never database.sql
-// or the historical patches. Bump this marker when appending the next block.
-const version = "commercial_014";
+// Existing installations only run pending increments, never the baseline again.
+const baseline = "commercial_014";
+const increments = ["commercial_015"];
+const version = increments.at(-1);
 const config = {
   host: process.env.DB_HOST || "localhost",
   port: Number(process.env.DB_PORT || 3306),
@@ -60,9 +61,9 @@ async function backup() {
   }
 }
 
-async function applied(connection) {
+async function applied(connection, marker) {
   const [rows] = await connection.execute(
-    "SELECT 1 FROM schema_migrations WHERE version = ?", [version],
+    "SELECT 1 FROM schema_migrations WHERE version = ?", [marker],
   );
   return rows.length > 0;
 }
@@ -71,9 +72,6 @@ async function migrate() {
   if (!config.database || config.database.startsWith("-") || !config.user) {
     throw new Error("Set DB_NAME and DB_USER before migrating");
   }
-  const sql = await readFile(
-    new URL("../migrations/gestion-commerciale.sql", import.meta.url), "utf8",
-  );
   const connection = await mysql.createConnection({ ...config, multipleStatements: true });
   try {
     const [[lock]] = await connection.query(
@@ -83,14 +81,27 @@ async function migrate() {
     const [journal] = await connection.query(
       "SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'schema_migrations'",
     );
-    if (journal.length && await applied(connection)) {
+    const initialized = journal.length && await applied(connection, baseline);
+    if (!initialized && process.argv.includes("--existing-only"))
+      throw new Error("Missing commercial_014; automatic baseline import refused");
+    const pending = initialized ? [] : [[baseline, "gestion-commerciale.sql"]];
+    for (const marker of increments) {
+      if (!journal.length || !(await applied(connection, marker)))
+        pending.push([marker, marker + ".sql"]);
+    }
+    if (!pending.length) {
       console.log("Already applied:", version);
       return;
     }
+    if (process.argv.includes("--verify-only"))
+      throw new Error("Missing migration; apply it before deployment or re-enable migrations");
     await backup();
-    await connection.query(sql);
-    if (!await applied(connection)) throw new Error("Missing migration marker");
-    console.log("Applied:", version);
+    for (const [marker, filename] of pending) {
+      const sql = await readFile(new URL("../migrations/" + filename, import.meta.url), "utf8");
+      await connection.query(sql);
+      if (!await applied(connection, marker)) throw new Error("Missing migration marker: " + marker);
+      console.log("Applied:", marker);
+    }
   } finally {
     // Closing also releases the advisory lock and rolls back unfinished DML.
     await connection.end();

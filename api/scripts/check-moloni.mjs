@@ -1,7 +1,12 @@
 import "dotenv/config";
 import { db } from "../src/config/database.js";
 import {
+  checkCompany,
+  firstIssueDate,
+  issuanceOpen,
   moloniConfig,
+  moloniRequest,
+  readList,
   readMoloniFiscalData,
 } from "../src/services/moloni.service.js";
 import {
@@ -10,6 +15,10 @@ import {
   reconcile,
 } from "../src/services/moloniFiscal.service.js";
 import { invoiceConfig } from "../src/services/moloniInvoices.service.js";
+import {
+  isPortugueseConsumer,
+  portugueseSaleRule,
+} from "../src/services/moloniReceipt.service.js";
 
 // Diagnostic only: SELECTs and Moloni queries, never a worker or a mutation.
 function check(ok, message) {
@@ -18,11 +27,384 @@ function check(ok, message) {
   return !!ok;
 }
 
+// Report only fixed labels, not provider messages or server credentials.
+function seriesError(message) {
+  const normalized = message.normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+  if (/^expired subscription\.?$/i.test(normalized))
+    return "abonnement expire selon API";
+  const causes = [
+    [/expir|caduc/i, "mention d'une expiration"],
+    [
+      /no active|not active|inactive|not have (?:an? )?(?:active )?subscription|sem subscricao|inativ/i,
+      "mention d'une absence ou inactivite",
+    ],
+    [
+      /not (?:available|included|supported)|does not (?:include|support|allow)|upgrade|higher plan|nao (?:inclui|permite|disponivel)/i,
+      "mention d'une restriction de fonctionnalite",
+    ],
+    [/\btrial\b|periodo de teste/i, "mention de la periode d'essai"],
+    [/\badd[-_ ]?ons?\b/i, "mention d'un module complementaire"],
+    [/\bsubscriptions?\b|subscri/i, "mention de l'abonnement"],
+    [/\blicen[cs]/i, "mention de la licence"],
+    [/\bplans?\b|\bplanos?\b/i, "mention du forfait"],
+    [
+      /permission|permiss|forbidden|access denied|not allowed|sem acesso|not authorized/i,
+      "droits insuffisants",
+    ],
+    [
+      /authentication|authenticated|logged in|token|API key/i,
+      "authentification",
+    ],
+    [
+      /cannot query|unknown (field|argument)|validation|type mismatch|syntax error/i,
+      "schema GraphQL",
+    ],
+    [/pagination|page size|quantity|\bqty\b/i, "pagination"],
+    [/required|mandatory|missing|obrigat/i, "parametre obligatoire"],
+    [
+      /internal server|internal error|unexpected error/i,
+      "erreur interne Moloni",
+    ],
+    [
+      /not found|no (document sets|series|results)|not configured|add one\b/i,
+      "element absent ou non configure",
+    ],
+  ];
+  const matches = causes.filter(([pattern]) => pattern.test(normalized));
+  return matches.map(([, label]) => label).join(", ") || "motif non classe";
+}
+
+async function probeSeries(companyId, signal, code, typeId) {
+  const label = code ? "Series " + code : "Series sans options";
+  const key = code ? "documentSetsForDocument" : "documentSets";
+  const query = code
+    ? `query SeriesTypeAK($id:Int!, $typeId:Int!) {
+        documentSetsForDocument(companyId:$id, documentTypeId:$typeId) {
+          errors { field msg } data { documentSetId }
+        }
+      }`
+    : `query SeriesAK($id:Int!) {
+        documentSets(companyId:$id) { errors { field msg } data { documentSetId } }
+      }`;
+  const response = await fetch("https://api.molonion.pt/v1", {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + process.env.MOLONI_API_KEY.trim(),
+    },
+    body: JSON.stringify({ query, variables: { id: companyId, typeId } }),
+    signal,
+  });
+  if (!check(response.ok, label + " HTTP " + response.status)) return false;
+  const body = await response.json();
+  const result = body?.data?.[key];
+  const errors = [...(body?.errors || []), ...(result?.errors || [])];
+  if (errors.length || body?.status >= 400) {
+    const source = body?.errors?.length ? "GraphQL" : "Moloni";
+    const reasons = errors.map((e) => seriesError(e?.msg || e?.message || ""));
+    const detail = [...new Set(reasons)].join("; ") || "motif non classe";
+    check(false, label + " : " + source + " / " + detail);
+    return !(body?.status >= 400 || body?.errors?.length);
+  }
+  if (!Array.isArray(result?.data))
+    return check(false, label + " : format inattendu");
+  check(true, label + " : lecture acceptee, nombre recu = " + result.data.length);
+  return true;
+}
+
+// Compare the general list with the document-specific query used by Moloni.
+// A successful probe never substitutes for the full fiscal catalogue.
+async function diagnoseSeries(companyId, signal) {
+  if (!(await probeSeries(companyId, signal))) return;
+  const types = await moloniRequest(
+    "documentTypes",
+    "query TypesAK { documentTypes { data { documentTypeId apiCode } } }",
+    {},
+    signal,
+  );
+  if (!check(Array.isArray(types.data), "Lecture des types de documents"))
+    return;
+  for (const [code, apiCode] of [
+    ["FT", "invoice"],
+    ["FR", "invoiceReceipt"],
+    ["RE", "receipt"],
+    ["NC", "creditNote"],
+    ["FF", "supplierInvoice"],
+  ]) {
+    const typeId = types.data.find((t) => t.apiCode === apiCode)?.documentTypeId;
+    if (!Number.isInteger(typeId) || typeId < 1) {
+      check(false, "Type " + code + " indisponible");
+      continue;
+    }
+    if (!(await probeSeries(companyId, signal, code, typeId))) return;
+    if (code === "FT" && process.argv.includes("--series"))
+      await probeSeriesDetails(companyId, typeId, signal);
+  }
+}
+
+// Only probe a rejected catalogue. Never print remote messages, values or headers.
+async function diagnoseRejection(companyId) {
+  const signal = AbortSignal.timeout(20000);
+  const report = (label, part) =>
+    check(part.data, label + (part.result ? " : " + part.result : ""));
+  if (!report("Identite seule", await checkCompany(signal, false))) return;
+  const zone = await checkCompany(signal, true);
+  report("Zone fiscale et motifs d'exoneration", zone);
+  if (zone.result && zone.result !== "rejected") return;
+  const lists = ["documentSets", "paymentMethods", "taxes"];
+  const parts = await Promise.all(
+    lists.map((key) => readList(key, companyId, signal)),
+  );
+  parts.forEach((part, i) => report(lists[i], part));
+  if (parts[0].checkSeriesByType)
+    console.log("[INFO] Liste generale indisponible, verification par type requise");
+  if (parts.some((p) => p.result && p.result !== "rejected")) return;
+
+  // Compare smaller selections to distinguish a rejected field from a rejected list.
+  const probe = async (label, key, fields) => {
+    const options =
+      key === "company" ? "" : ", options:{pagination:{page:1,qty:1}}";
+    const query = `query DiagnosticAK($id:Int!) {
+      ${key}(companyId:$id${options}) { errors { field msg } data { ${fields} } }
+    }`;
+    const part = await moloniRequest(key, query, { id: companyId }, signal);
+    return report(label, part);
+  };
+  if (zone.result === "rejected") {
+    await probe(
+      "Zone et types de TVA",
+      "company",
+      "fiscalZone { fiscalZone fiscalZoneFinanceTypes { id isVAT } }",
+    );
+    await probe(
+      "Motifs sans filtre",
+      "company",
+      "fiscalZone { exemption { reasons { code name } } }",
+    );
+    await probe(
+      "Motifs avec filtre",
+      "company",
+      "fiscalZone { exemption { reasons(includeLegacy:false) { code name } } }",
+    );
+  }
+  if (parts[0].result === "rejected") {
+    if (
+      await probe("Series seules", "documentSets", "documentSetId name visible")
+    ) {
+      await probe(
+        "Types des series",
+        "documentSets",
+        "documentTypes { documentType { apiCode } }",
+      );
+      await probe(
+        "Etat AT des series",
+        "documentSets",
+        "documentTypes { at { state } }",
+      );
+    } else await diagnoseSeries(companyId, signal);
+  }
+  if (parts[1].result === "rejected")
+    await probe(
+      "Paiements seuls",
+      "paymentMethods",
+      "paymentMethodId name visible",
+    );
+  if (parts[2].result === "rejected")
+    await probe("Taxes seules", "taxes", "taxId name value visible");
+}
+
+// Compare the documented read paths without treating a failed catalogue as valid.
+const seriesFields = `documentSetId companyId name visible
+          documentTypes { initialNumber documentType { apiCode } at { date state code } }`;
+
+async function probeSeriesDetails(companyId, typeId, signal) {
+  const byType = (fields) => moloniRequest(
+    "documentSetsForDocument",
+    `query DetailTypeAK($id:Int!, $typeId:Int!) {
+      documentSetsForDocument(companyId:$id, documentTypeId:$typeId) {
+        errors { field msg } data { ${fields} }
+      }
+    }`, { id: companyId, typeId }, signal,
+  );
+  const list = await byType("documentSetId name");
+  const found = list.data?.filter((s) => s.name === "AKF2027");
+  if (!check(found?.length === 1, "AKF2027 dans la liste FT")) return;
+  const id = found[0].documentSetId;
+  await checkSeriesDetail(companyId, id);
+  const full = await byType(seriesFields);
+  const match = full.data?.find((s) => s.documentSetId === id);
+  console.log("[INFO] Detail par type :", full.result || (match ? "recu" : "absent"));
+  if (match) return verifySeries(companyId, id, match);
+  const history = await moloniRequest(
+    "documentSetATStatuses",
+    `query SeriesHistoryAK($id:Int!) {
+      documentSetATStatuses(companyId:$id) {
+        errors { field msg } data { documentSetId documentSet { ${seriesFields} } }
+      }
+    }`, { id: companyId }, signal,
+  );
+  const entry = history.data?.find((s) => s.documentSetId === id);
+  console.log("[INFO] Detail via historique AT :", history.result || (entry ? "recu" : "absent"));
+  if (entry) verifySeries(companyId, id, entry.documentSet);
+}
+
+// The date registered with AT is distinct from the application's issuance gate.
+const seriesStartDate = "2026-12-31";
+
+// Read the agreed 2027 series without requesting AT codes or logging them.
+async function checkSeries2027(companyId, sets) {
+  const found = sets.filter((s) => s.name === "AKF2027" && s.companyId === companyId);
+  if (!check(found.length === 1 && found[0].visible === 1, "Serie AKF2027 unique et visible"))
+    return;
+  await checkSeriesDetail(companyId, found[0].documentSetId);
+}
+
+async function checkSeriesDetail(companyId, documentSetId) {
+  const { data, result } = await moloniRequest(
+    "documentSet",
+    `query VerifySeriesAK($companyId:Int!, $documentSetId:Int!) {
+      documentSet(companyId:$companyId, documentSetId:$documentSetId) {
+        errors { field msg }
+        data { ${seriesFields} }
+      }
+    }`,
+    { companyId, documentSetId },
+    AbortSignal.timeout(10000),
+  );
+  verifySeries(companyId, documentSetId, data, result);
+}
+
+function verifySeries(companyId, documentSetId, data, result) {
+  if (!check(
+    data?.companyId === companyId && data.documentSetId === documentSetId &&
+      data.name === "AKF2027" && data.visible === 1 && Array.isArray(data.documentTypes),
+    "Verification de la serie AKF2027" + (result ? " : " + result : ""),
+  )) return;
+  for (const [label, type] of [
+    ["FT", "invoice"],
+    ["FR", "invoiceReceipt"],
+    ["NC", "creditNote"],
+  ]) {
+    const matches = data.documentTypes.filter((d) => d?.documentType?.apiCode === type);
+    if (!check(matches.length === 1, label + " : type unique dans AKF2027")) continue;
+    const { initialNumber, at } = matches[0];
+    check(initialNumber === 1, label + " : premier numero 1");
+    check(at?.date === seriesStartDate, label + " : debut de serie " + seriesStartDate);
+    if (at?.date !== seriesStartDate)
+      console.log("[REVUE]", label, "date API :", /^\d{4}-\d{2}-\d{2}$/.test(at?.date) ? at.date : "format inattendu");
+    check(at?.state === "active" && typeof at.code === "string" && at.code.trim(),
+      label + " : actif avec code AT");
+  }
+}
+
+// Read only flags and internal IDs. Never fetch the customer directory's
+// names, addresses or tax numbers to find the company's anonymous customer.
+async function checkConsumer(companyId) {
+  const signal = AbortSignal.timeout(15000);
+  const configured = process.env.MOLONI_CONSUMER_CUSTOMER_ID;
+  let id = Number(configured);
+  if (!configured) {
+    let seen = 0;
+    for (let page = 1; page <= 10; page++) {
+      const part = await moloniRequest(
+        "customers",
+        `query ConsumerListAK($companyId:Int!,$page:Int!){
+          customers(companyId:$companyId,options:{pagination:{page:$page,qty:500}}){
+            errors {field msg} data {customerId isDefault}
+            options {pagination {count page}}
+          }
+        }`,
+        { companyId, page }, signal,
+      );
+      const { count, page: current } = part.pagination || {};
+      if (!Array.isArray(part.data) || current !== page || !Number.isInteger(count))
+        return check(false, "Lecture des indicateurs de client par defaut");
+      for (const row of part.data) {
+        if (row.isDefault !== true) continue;
+        if (id || !Number.isSafeInteger(row.customerId) || row.customerId < 1)
+          return check(false, "Client par defaut ambigu");
+        id = row.customerId;
+      }
+      seen += part.data.length;
+      if (seen === count) break;
+      if (!part.data.length || seen > count || page === 10)
+        return check(false, "Liste des clients incomplete");
+    }
+  }
+  if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647)
+    return check(false, "Identifiant du client par defaut introuvable ou invalide");
+  const { data } = await moloniRequest(
+    "customer",
+    `query ConsumerAK($companyId:Int!,$id:Int!){
+      customer(companyId:$companyId,customerId:$id){
+        errors {field msg} data {customerId visible isDefault vat country {iso3166_1}}
+      }
+    }`,
+    { companyId, id }, signal,
+  );
+  if (check(data?.customerId === id && isPortugueseConsumer(data),
+    "Client par defaut Moloni actif, Portugal, sans numero fiscal")) {
+    if (!configured)
+      console.log("[REVUE] Client generique verifie, non associe ; identifiant interne :", id);
+    else console.log("[OK] Client par defaut associe");
+  }
+}
+
+async function checkEntities(companyId) {
+  const [rows] = await db.execute(
+    `SELECT CASE
+       WHEN v.status<>'active' THEN 'inactive_variant'
+       WHEN p.sale_enabled=1 THEN p.condition_type
+       WHEN p.rental_enabled=1 THEN 'rental'
+       ELSE 'unavailable'
+     END AS entity_group,
+      COUNT(*) AS total, COUNT(l.remote_id) AS linked
+     FROM product_variants v JOIN products p ON p.id=v.product_id
+     LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind='variant' AND l.local_id=v.id
+     WHERE p.status='active'
+     GROUP BY entity_group
+     UNION ALL SELECT 'customer', COUNT(*), COUNT(l.remote_id)
+     FROM customer_billing b JOIN users u ON u.id=b.user_id
+     LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind='customer' AND l.local_id=u.id
+     WHERE b.country='PT' AND u.status='active' AND u.role='user'
+     UNION ALL SELECT 'supplier', COUNT(*), COUNT(l.remote_id)
+     FROM suppliers s LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind='supplier' AND l.local_id=s.id
+     WHERE s.country_code='PT' AND s.archived_at IS NULL`,
+    [companyId, companyId, companyId],
+  );
+  for (const { entity_group: group, total, linked } of rows) {
+    if (group === "inactive_variant" || group === "unavailable") {
+      console.log("[INFO]", group, ": variantes hors synchronisation", total);
+      continue;
+    }
+    console.log(Number(total) > Number(linked) ? "[REVUE]" : "[INFO]",
+      group, ": fiches liees", linked, "/", total);
+  }
+  console.log("[INFO] M13 : controle individuel des achats requis avant emission");
+  const [[stock]] = await db.execute(
+    `SELECT COUNT(*) AS variants, COUNT(l.id) AS opening, COUNT(r.lot_id) AS documented,
+       COALESCE(SUM(r.review_status='m13'),0) AS approved,
+       COALESCE(SUM(v.stock_quantity),0) AS physical, COALESCE(SUM(v.reserved_quantity),0) AS reserved
+     FROM product_variants v JOIN products p ON p.id=v.product_id
+     LEFT JOIN stock_lots l ON l.product_variant_id=v.id AND l.source='opening'
+     LEFT JOIN opening_lot_reviews r ON r.lot_id=l.id
+     WHERE p.status='active' AND v.status='active' AND p.sale_enabled=1 AND p.condition_type='second_hand'`,
+  );
+  console.log("[INFO] Occasion : variantes", stock.variants, "stock", stock.physical,
+    "reserve", stock.reserved, "lots initiaux", stock.opening, "documentes", stock.documented,
+    "valides M13", stock.approved);
+  await checkConsumer(companyId);
+}
+
 async function inspect() {
   const { companyId, keyStatus } = moloniConfig();
   const { mode, revision, issueApproved } = invoiceConfig();
   const env = process.env;
   console.log("Moloni ON | mode : " + mode + " | controle en lecture seule");
+  console.log("[INFO] Emission au plus tot le " + firstIssueDate + " a 00:00 (Lisbonne)");
+  if (!issuanceOpen())
+    check(!issueApproved && mode !== "issue", "Emission verrouillee avant la date de lancement");
   const validCompany = check(companyId, "Identifiant entreprise");
   const key = check(keyStatus === "configured", "Format de la cle serveur");
   check(
@@ -44,9 +426,9 @@ async function inspect() {
   if (!validCompany || !key) return;
   if (!check(env.DB_NAME && env.DB_USER, "Base de donnees explicite")) return;
   const [markers] = await db.execute(
-    "SELECT version FROM schema_migrations WHERE version='commercial_014'",
+    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015')",
   );
-  if (!check(markers.length === 1, "Migration commercial_014")) return;
+  if (!check(markers.length === 2, "Migrations commercial_014 et commercial_015")) return;
   const [roles] = await db.execute(
     "SELECT role FROM commercial_role_permissions WHERE permission='moloni.manage'",
   );
@@ -76,6 +458,13 @@ async function inspect() {
       job.mode,
     );
   const remote = await readMoloniFiscalData();
+  if (remote.result === "rejected") {
+    try {
+      await diagnoseRejection(companyId);
+    } catch {
+      check(false, "Diagnostic des requetes incomplet (delai ou connexion)");
+    }
+  }
   if (
     !check(
       remote.data,
@@ -92,6 +481,44 @@ async function inspect() {
     )
   )
     return;
+  if (remote.data.seriesConfirmedEmpty)
+    console.log("[INFO] Absence de series confirmee par type : FT, FR, RE, NC, FF");
+  console.log(
+    "[INFO] Catalogue : TVA " + catalog.vat.length +
+      ", paiements " + catalog.payments.length +
+      ", motifs d'exoneration " + catalog.exemptions.length +
+      ", series actives FR " + catalog.series.FR.filter((s) => s.active).length,
+  );
+  if (process.argv.includes("--series")) {
+    console.log("[INFO] Verification AKF2027 en lecture seule, sans emission");
+    await checkSeries2027(companyId, remote.data.sets);
+    return;
+  }
+  if (process.argv.includes("--catalog")) {
+    const rates = catalog.vat.map((t) => t.value).sort((a, b) => a - b);
+    if (rates.length) console.log("[INFO] Taux TVA lus (%) :", rates.join(", "));
+    else {
+      const { fiscalZone: zone, taxes } = remote.data;
+      const zoneCode = (v) => typeof v === "string" && /^[a-z]{2}(?:[-_ ][a-z0-9]{1,3})?$/i.test(v.trim())
+        ? v.trim() : "?";
+      console.log("[REVUE] Zone entreprise :", zoneCode(zone.fiscalZone));
+      const number = (v) => Number.isFinite(v) ? v : "?";
+      const types = zone.fiscalZoneFinanceTypes.map((t) => {
+        const flag = [true, false, 1, 0, "1", "0"].includes(t?.isVAT)
+          ? typeof t.isVAT + ":" + t.isVAT : "autre";
+        return number(t?.id) + "=" + flag;
+      });
+      console.log("[REVUE] Types fiscaux (id=indicateur TVA) :", types.join(", "));
+      console.log("[REVUE] Taxes recues :", taxes.length);
+      for (const t of taxes.slice(0, 10)) {
+        console.log("[REVUE] Taxe (%)", number(t.value), "visible", number(t.visible),
+          "zone", zoneCode(t.fiscalZone), "type", number(t.fiscalZoneFinanceType),
+          "motif d'exoneration", Boolean(t.exemptionReason));
+      }
+    }
+    console.log("[INFO] Lecture du catalogue uniquement, emission non verifiee");
+    return;
+  }
   const settings = await fiscalSettings(companyId);
   if (
     !check(
@@ -106,34 +533,30 @@ async function inspect() {
   );
   const { draft, removed } = reconcile(settings, catalog);
   check(!removed, "Choix fiscaux toujours disponibles, taux et zone inchanges");
+  console.log("[INFO] Ventes Portugal uniquement ; aucune destination etrangere ou inconnue");
   const required = [
     "series.FR",
     "priceBasis",
     "payments.stripe",
     "PT.sale",
-    "AO.sale",
+    "PT.second_hand",
   ];
   if (env.MOLONI_CREDIT_WRITES_ENABLED === "true") required.push("series.NC");
   const missing = required.filter((k) => !draft[k]);
   check(
     !missing.length,
-    "Parametres de vente PT/AO" +
+    "Parametres de vente PT" +
       (missing.length ? " manquants : " + missing.join(", ") : ""),
   );
-  check(
-    !(
-      draft.priceBasis === "exclusive" &&
-      [draft["PT.sale"], draft["AO.sale"]].some((v) => v?.startsWith("vat:"))
-    ),
-    "Prix compatibles avec le total encaisse",
-  );
+  check(portugueseSaleRule(catalog, draft, "sale"), "PT neuf : TVA 23 %");
+  check(portugueseSaleRule(catalog, draft, "second_hand"), "PT occasion : motif M13");
+  check(draft.priceBasis === "inclusive", "Prix TTC compatibles avec le total encaisse");
   const services = ["shipping", "rental", "deposit", "gift"];
-  for (const kind of ["second_hand", ...services]) {
+  for (const kind of services) {
     const id = env["MOLONI_" + kind.toUpperCase() + "_PRODUCT_ID"];
     if (
       !draft["PT." + kind] ||
-      !draft["AO." + kind] ||
-      (kind !== "second_hand" && !/^[1-9]\d*$/.test(id || ""))
+      !/^[1-9]\d*$/.test(id || "")
     )
       console.log(
         "[REVUE]",
@@ -143,6 +566,10 @@ async function inspect() {
   }
   if (!draft["payments.gift_card"])
     console.log("[REVUE] Paiement par carte cadeau non associe");
+  if (process.argv.includes("--entities")) {
+    await checkEntities(companyId);
+    return;
+  }
   if (!env.MOLONI_CONSUMER_CUSTOMER_ID)
     console.log(
       "[REVUE] Commande sans profil de facturation : client par defaut absent",
@@ -150,7 +577,8 @@ async function inspect() {
   const [[links]] = await db.execute(
     `SELECT COUNT(*) n FROM product_variants v JOIN products p ON p.id=v.product_id
     LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind='variant' AND l.local_id=v.id
-    WHERE p.status='active' AND l.remote_id IS NULL`,
+    WHERE p.status='active' AND v.status='active' AND (p.sale_enabled=1 OR p.rental_enabled=1)
+      AND l.remote_id IS NULL`,
     [companyId],
   );
   if (links.n)

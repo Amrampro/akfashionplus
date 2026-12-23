@@ -49,6 +49,7 @@ export function readDocuments(req, allowed) {
 function ownerKey(owner) {
   if (owner === "invoice") return "invoice_id";
   if (owner === "expense") return "expense_id";
+  if (owner === "lot") return "lot_id";
   throw new Error("Invalid commercial document owner");
 }
 

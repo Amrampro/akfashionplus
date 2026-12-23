@@ -7062,6 +7062,51 @@ textarea:focus {
   border-top: 1px solid #dfd5c3;
 }
 
+.opening-review {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 2px solid #d8a123;
+}
+
+.opening-review h3 { margin: 0; }
+.opening-review p, .opening-review small { color: #49556d; line-height: 1.5; }
+.opening-review .admin-product-form-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+  align-items: start;
+}
+.opening-review label, .opening-review select, .opening-review input {
+  min-width: 0;
+  max-width: 100%;
+}
+.opening-review form > label {
+  display: grid;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 700;
+}
+.opening-review form > label select {
+  padding: 10px;
+  border: 1px solid #c6bda8;
+  border-radius: 6px;
+  color: #071846;
+  background: white;
+}
+.opening-review form > .opening-check {
+  margin-top: 14px;
+  grid-template-columns: 18px 1fr;
+  line-height: 1.45;
+  font-weight: 500;
+}
+.opening-check input { width: 17px; height: 17px; accent-color: #071846; }
+.opening-review .table-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: normal;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 760px) {
   .stock-page .admin-product-filters {
     grid-template-columns: minmax(0, 1fr);

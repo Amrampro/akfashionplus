@@ -1,4 +1,15 @@
 import express from "express";
+import multer from "multer";
+import {
+  reviewForLot,
+  submitEvidence,
+  validateEvidence,
+} from "../models/openingLot.model.js";
+import {
+  downloadDocument,
+  readDocuments,
+  uploadDocuments,
+} from "../services/commercialDocuments.service.js";
 import { requireAuth } from "../middlewares/auth.middleware.js";
 import {
   requireCommercialPermission,
@@ -37,6 +48,40 @@ router.get("/activity", async (req, res) =>
 );
 const adjust = requireCommercialPermission("stock.adjust");
 const actor = (req) => ({ userId: req.user.id, ip: req.ip });
+const purchases = requireCommercialPermission("purchases.manage");
+router.get("/opening/:id", purchases, async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  return ok(res, await reviewForLot(Number(req.params.id)));
+});
+router.get(
+  "/opening/:id/documents/:document",
+  purchases,
+  downloadDocument("lot"),
+);
+router.post(
+  "/opening/:id",
+  purchases,
+  adjust,
+  uploadDocuments("evidence"),
+  async (req, res) => {
+    const { data, files } = readDocuments(req, ["evidence"]);
+    return created(
+      res,
+      await submitEvidence(
+        Number(req.params.id),
+        data,
+        files.evidence,
+        actor(req),
+      ),
+    );
+  },
+);
+router.post("/opening/:id/review", purchases, adjust, async (req, res) =>
+  ok(
+    res,
+    await validateEvidence(Number(req.params.id), req.body ?? {}, actor(req)),
+  ),
+);
 router.post("/:id/adjustments", adjust, async (req, res) =>
   created(
     res,
@@ -73,6 +118,10 @@ router.put("/:id/threshold", adjust, async (req, res) => {
     : fail(res, 404, "inventory.missing");
 });
 router.use((error, _req, res, next) => {
+  if (error instanceof multer.MulterError || error.message === "purchase.file")
+    return fail(res, 422, "purchase.file");
+  if (error.purchaseStatus)
+    return fail(res, error.purchaseStatus, "inventory.lotInvalid");
   if (error.status && error.message?.startsWith("inventory."))
     return fail(res, error.status, error.message);
   if (error.code === "ER_NO_SUCH_TABLE")

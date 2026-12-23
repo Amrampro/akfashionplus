@@ -39,18 +39,21 @@ export async function dashboardStock(withThresholds = true) {
 export async function listStock() {
   const rows =
     await query(`SELECT v.id,v.sku,v.size,v.color_name,v.stock_quantity,v.reserved_quantity,
-      p.name_fr,p.name_en,p.name_pt,p.sku product_sku,
+      p.name_fr,p.name_en,p.name_pt,p.sku product_sku,p.condition_type,p.sale_enabled,
       (v.status='active' AND p.status='active') AS active,
       ${available} available, ${threshold} threshold, t.product_variant_id IS NOT NULL customized,
       COALESCE(l.quantity,0) lot_quantity, COALESCE(l.costed,0) costed,
-      COALESCE(l.known_value,0) known_value, COALESCE(l.lots,0) lots
+      COALESCE(l.known_value,0) known_value, COALESCE(l.lots,0) lots,
+      l.opening_review
     ${fromVariants}
     ${joinThreshold}
     LEFT JOIN (
       SELECT product_variant_id, COUNT(*) lots, SUM(remaining_quantity) quantity,
+        MAX(CASE WHEN source='opening' THEN COALESCE(r.review_status,
+          IF(unit_cost_eur IS NULL,'missing','legacy')) END) opening_review,
         SUM(CASE WHEN unit_cost_eur IS NOT NULL THEN remaining_quantity ELSE 0 END) costed,
         ROUND(SUM(remaining_quantity * unit_cost_eur),2) known_value
-      FROM stock_lots
+      FROM stock_lots sl LEFT JOIN opening_lot_reviews r ON r.lot_id=sl.id
       GROUP BY product_variant_id
     ) l ON l.product_variant_id=v.id
     ORDER BY active DESC,available,v.sku`);

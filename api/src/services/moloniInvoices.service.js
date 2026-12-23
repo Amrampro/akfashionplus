@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { db, query } from "../config/database.js";
-import { moloniConfig, issueApproved } from "./moloni.service.js";
+import { moloniConfig, issuanceOpen, issueApproved } from "./moloni.service.js";
 import { recordActivity } from "./moloniAdmin.service.js";
 import {
   InvoiceProblem,
@@ -166,6 +166,8 @@ export async function processDueInvoices() {
   const { companyId, keyStatus } = moloniConfig();
   const { mode } = invoiceConfig();
   if (mode === "off" || !companyId || keyStatus !== "configured") return;
+  // Leave pending and retried jobs intact instead of consuming their attempts.
+  if (mode === "issue" && !issuanceOpen()) return;
   const c = await db.getConnection();
   const lock = "ak:moloni:invoices:" + companyId;
   let locked = false;

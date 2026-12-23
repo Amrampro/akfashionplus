@@ -6,7 +6,7 @@ Cette procédure concerne l'API et l'administration web. Toutes les commandes np
 
 1. Relever les dernières références déjà facturées et convenir avec le comptable de la date de bascule. Ne pas facturer une même vente via deux systèmes.
 2. Préparer la sauvegarde et tester sa restauration sur une base séparée. Ne jamais importer `database.sql` sur la base existante. Vérifier la disponibilité de `mysqldump` (ou `DB_DUMP_BIN`), les droits de sauvegarde et l'espace disque.
-3. Vérifier la migration `commercial_014` dans `schema_migrations`. Le workflow sur `main` exécute la migration avant le déploiement **seulement** si la variable GitHub `ENABLE_DB_MIGRATIONS` vaut `true`. Sinon, préparer le script et le SQL cumulé de cette version sur le serveur et lancer `npm run db:migrate` avant la bascule. Le script sauvegarde dans `~/.akfashionplus/backups` avant d'appliquer une migration manquante. En cas d'échec, arrêter et examiner l'état des tables avant toute reprise.
+3. La production doit déjà porter le marqueur `commercial_014`. Un push sur `main` exécute les tests, construit le web, puis lance `npm run db:migrate -- --existing-only` avant le déploiement. Le script sauvegarde dans `~/.akfashionplus/backups` avant toute migration manquante et ne rejoue pas le socle historique. Pour chaque évolution, ajouter le fichier SQL et son marqueur dans `increments` de `api/scripts/migrate.mjs`. Si la variable GitHub `ENABLE_DB_MIGRATIONS` vaut explicitement `false`, il faut importer manuellement les incréments manquants (ici `api/migrations/commercial_015.sql`) avant de relancer le déploiement. Une sauvegarde échouée ou une version manquante bloque la publication. Le workflow ne remplace ni le fichier .env ni les fichiers utilisateurs.
 4. Mettre la clé dédiée dans la configuration privée du serveur, jamais dans le client, le dépôt, le manuel ou les journaux. Utiliser les droits minimaux et prévoir une échéance de renouvellement. Vérifier l'identifiant de société avec le responsable. Redémarrer l'API après tout changement de configuration.
 
 Réglages initiaux (les champs vides sont à compléter uniquement à l'étape indiquée) :
@@ -25,9 +25,35 @@ MOLONI_CREDIT_WRITES_ENABLED=false
 ## 2. Contrôler en lecture seule
 
 - Renseigner l'identifiant et la clé. Dans **Moloni ON > Connexion**, activer la liaison puis la tester. Vérifier le nom de l'entreprise. La liaison n'est pas le mode d'émission.
-- Sous **Configuration fiscale**, importer le catalogue. Faire valider par le comptable les séries FR et NC, les moyens de paiement, la base de prix et chaque opération utilisée au Portugal et en Angola. Ne pas déduire une exonération du seul pays. Enregistrer et relever la version. Chaque nouvel import impose de sauvegarder à nouveau après vérification.
-- Reporter cette version dans `MOLONI_INVOICE_FISCAL_REVISION`. Lancer `npm run moloni:check`. Le contrôle lit les données sans modifier les tables ni créer de document. Il exige les règles de vente PT/AO et Stripe pour cette boutique. Traiter les lignes `[BLOQUE]` (code de sortie 1) et examiner chaque ligne `[REVUE]` selon les opérations réellement proposées. Un code 0 ne valide ni la fiscalité, ni les droits d'écriture.
-- Vérifier les associations de variantes, le client par défaut pour les ventes sans profil, le pays de retrait si le guichet n'en définit pas et les articles de service sans stock : ports de vente et d'achat, locations, cautions et cadeaux. Les variables sont dans `api/.env.example`. Ne jamais reprendre les identifiants fictifs des tests.
+- Sous **Configuration fiscale**, importer le catalogue. Faire valider par le comptable les séries FR et NC, les moyens de paiement, la base de prix et chaque opération utilisée au Portugal. Enregistrer et relever la version. Chaque nouvel import impose de sauvegarder à nouveau après vérification.
+- Reporter cette version dans `MOLONI_INVOICE_FISCAL_REVISION`. Lancer `npm run moloni:check`. Ce contrôle en lecture seule vérifie le catalogue PT, les prix TTC, Stripe et les règles portugaises (23 % et M13). Traiter les lignes `[BLOQUE]` (code de sortie 1) et examiner chaque ligne `[REVUE]`. Un code 0 ne valide ni la fiscalité, ni les droits d'écriture, ni la couverture du catalogue.
+- Lancer `npm run moloni:check -- --entities` pour compter les liens des variantes actives, des profils de facturation PT et des fournisseurs PT. Le diagnostic vérifie le client générique Moloni (actif, par défaut, PT, sans numéro fiscal). Si `MOLONI_CONSUMER_CUSTOMER_ID` est vide, il recherche son identifiant sans l'enregistrer. Un profil de facturation nominatif doit toujours avoir son propre lien. Vérifier séparément les articles de service sans stock : ports de vente et d'achat, locations, cautions et cadeaux.
+- La préparation des factures-reçus exige un pays de livraison ou de guichet explicitement PT et un profil de facturation PT si présent. Aucun pays de secours ni règle AO n'est utilisé. Aucun contrôle régional automatique : vérifier le territoire avant toute activation. Le mode brouillon permet la revue des articles d'occasion ; en mode émission, la commande entière reste bloquée pour contrôle manuel si un article nécessite M13. Ne pas émettre en parallèle dans deux systèmes.
+
+### Paramétrage à respecter pour les prochains blocs
+
+Consignes du comptable pour les ventes nationales, à contrôler avant émission. Ce tableau ne vaut pas enregistrement dans Moloni ON.
+
+| Cas | Paramètre et contrôle à effectuer |
+| --- | --- |
+| Neuf, Portugal continental | `PT.sale` : régime normal, 23 % pour les articles concernés (vêtements et accessoires). Sélectionner le taux par sa valeur et sa zone dans le catalogue de l'entreprise, jamais un identifiant fictif. Vérifier la base HT/TTC et le total réellement encaissé. |
+| Occasion admissible achetée à un particulier | `PT.second_hand` : vérifier le motif `M13` (« Regime da margem de lucro - Bens em segunda mão »). Pas de TVA détaillée sur la facture client ; ce n'est pas une exonération générale. Le motif ne calcule pas la TVA sur la marge. |
+| Justificatifs et marge | Conserver le registre d'achat (vendeur, date, preuve, article, quantité, coût unitaire) et le lien entre chaque unité ou lot et sa revente. Maintenir l'ajout manuel au catalogue par l'administrateur. Ne pas déduire l'éligibilité du seul état du produit. En cas d'achat non justifié ou de coût non attribuable, faire contrôler avant émission. |
+| Autres cas | Ne pas extrapoler aux ventes en Angola, aux régions autonomes, aux locations, cautions, cadeaux ou frais de transport. Confirmer les règles applicables séparément. |
+
+Contrôles en lecture seule : `npm run moloni:check -- --catalog` puis `npm run moloni:check -- --series`. Pour `AKF2027`, la date de début enregistrée auprès de l'AT et dans Moloni est le 31/12/2026 (FT, FR et NC, premier numéro 1). Vérifier les codes AT et les droits WSE (séries) et WFA (factures). Le contrôle complet reste `npm run moloni:check`.
+
+L'API interdit l'émission avant le 01/01/2027 à 00:00, heure de Lisbonne. En mode `issue`, la file attend cette date sans consommer de tentatives. Un brouillon antérieur ne doit pas être finalisé par l'application. Cette limite ne déclenche aucune activation et ne contrôle pas les opérations manuelles dans Moloni ON. Garder le mode `off` jusqu'à validation.
+
+Références : [régime des biens d'occasion](https://diariodarepublica.pt/dr/legislacao-consolidada/decreto-lei/1996-835637613), [motif M13, page 4](https://info.portaldasfinancas.gov.pt/pt/apoio_ao_contribuinte/Negocios/Faturacao/Regras_mecanismos_comunicacao/e_Fatura/e_Fatura_Comunicacao_elementos_docs_faturacao_2022_seguintes/Documents/Tabela_Codigos_Motivo_Isencao.pdf#page=4), [droits du sous-utilisateur AT](https://www.molonion.pt/help/customer-area/tax-authority/how-to-create-a-new-user-on-the-ta-website).
+
+### Régularisation des lots initiaux d'occasion
+
+Dans **État des stocks → Stocks initiaux à régulariser**, ouvrir la fiche de la variante. Renseigner les données réelles de l'achat initial et joindre la preuve privée (PDF, JPEG ou PNG, 5 Mo maximum). Un même dossier doit justifier **toutes les pièces du lot initial au même prix et aux mêmes conditions**, y compris les pièces déjà sorties. Si plusieurs acquisitions sont mélangées, ne pas utiliser de prix moyen fictif ni recréer une réception. Sans lot initial, ne pas en inventer.
+
+Le dossier reste en attente, modifiable avec un nouveau justificatif, sans valorisation jusqu'à la confirmation explicite du coût et du régime avec le comptable. La validation M13 de ce parcours est limitée aux acquisitions PT auprès d'un particulier non assujetti ou d'un revendeur sous régime de la marge. Le choix « M13 non retenu » valorise le lot mais ne permet pas sa synchronisation M13. En cas de doute, laisser en attente. L'accès aux justificatifs exige les droits achats et stock, les écritures exigent aussi le droit d'ajustement.
+
+La décision est journalisée et définitive. Elle ne modifie ni quantités, ni réservations, ni allocations historiques de coûts, ni règles d'émission. Un lot épuisé peut être documenté sans reconstituer le stock. La synchronisation M13 exige un stock positif intégralement couvert par le lot validé ; aucune synchronisation ni facture automatique n'est déclenchée ici.
 
 ## 3. Valider avant l'ouverture
 

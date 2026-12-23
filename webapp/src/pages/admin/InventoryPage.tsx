@@ -9,6 +9,7 @@ import {
 import {
   ChevronLeft,
   ChevronRight,
+  FileCheck2,
   RefreshCw,
   SlidersHorizontal,
   X,
@@ -17,6 +18,7 @@ import AdminLayout from "../../components/layout/AdminLayout";
 import { LanguageContext } from "../../contexts/LanguageContext";
 import { useAdminData } from "../../hooks/useAdminData";
 import { put } from "../../services/api";
+import OpeningLotReview from "./OpeningLotReview";
 
 type Row = {
   id: number;
@@ -38,6 +40,9 @@ type Row = {
   unknown: number;
   costed: number;
   discrepancy: boolean;
+  condition_type: string;
+  sale_enabled: number;
+  opening_review: "missing" | "pending" | "m13" | "excluded" | "legacy" | null;
 };
 type Stock = { rows: Row[]; defaultThreshold: number };
 type Lot = {
@@ -91,12 +96,14 @@ function VariantDialog({
   row: Row;
   defaultThreshold: number;
   close: () => void;
-  saved: () => void;
+  saved: (message?: string) => void;
 }) {
   const { name, label, money, unitPrice, date } = useLabels();
   const dialog = useRef<HTMLDialogElement>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
+  const [submitted, setSubmitted] = useState(false);
+  const dismiss = () => (submitted ? saved("review_pending") : close());
   const [version, setVersion] = useState(0);
   const { data: lots, error } = useAdminData<Lot[]>(
     "/inventory/" + row.id + "/lots",
@@ -133,7 +140,7 @@ function VariantDialog({
       aria-labelledby="stock-title"
       onCancel={(e) => {
         e.preventDefault();
-        if (!busy) close();
+        if (!busy) dismiss();
       }}
     >
       <div className="supplier-line">
@@ -142,7 +149,7 @@ function VariantDialog({
           type="button"
           className="supplier-icon"
           aria-label={label("close")}
-          onClick={close}
+          onClick={dismiss}
           disabled={busy}
         >
           <X size={18} />
@@ -260,6 +267,22 @@ function VariantDialog({
                 <dd>{money(lot.remaining_value)}</dd>
               </div>
             </dl>
+            {isSecondHand(row) &&
+              lot.source === "opening" &&
+              row.opening_review !== "legacy" && (
+                <OpeningLotReview
+                  lot={lot}
+                  variantId={row.id}
+                  discrepancy={row.discrepancy}
+                  busy={busy}
+                  setBusy={setBusy}
+                  saved={saved}
+                  onPending={() => setSubmitted(true)}
+                  label={label}
+                  date={date}
+                  price={unitPrice}
+                />
+              )}
           </div>
         ))
       )}
@@ -270,7 +293,18 @@ function VariantDialog({
 const normalize = (text: string) =>
   text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 
+const isSecondHand = (row: Row) =>
+  row.condition_type === "second_hand" &&
+  !!row.sale_enabled &&
+  row.status !== "inactive";
+
 function matches(row: Row, key: string) {
+  if (key === "used") return isSecondHand(row);
+  if (key === "toReview")
+    return (
+      isSecondHand(row) &&
+      (row.opening_review === "missing" || row.opening_review === "pending")
+    );
   if (key === "unpriced") return row.unknown > 0;
   if (key === "mismatch") return row.discrepancy;
   return !key || row.status === key;
@@ -337,11 +371,7 @@ export default function InventoryPage(
             </button>
           </div>
         </div>
-        {message && (
-          <strong role="status">
-            {message} · {label("saved")}
-          </strong>
-        )}
+        {message && <strong role="status">{message}</strong>}
         {error ? (
           <div role="alert" className="table-actions">
             {label(error)}
@@ -378,14 +408,21 @@ export default function InventoryPage(
                   <option value="">
                     {label("all")} ({data.rows.length})
                   </option>
-                  {["out", "low", "ok", "inactive", "unpriced", "mismatch"].map(
-                    (key) => (
-                      <option key={key} value={key}>
-                        {label(key)} (
-                        {data.rows.filter((row) => matches(row, key)).length})
-                      </option>
-                    ),
-                  )}
+                  {[
+                    "used",
+                    "toReview",
+                    "out",
+                    "low",
+                    "ok",
+                    "inactive",
+                    "unpriced",
+                    "mismatch",
+                  ].map((key) => (
+                    <option key={key} value={key}>
+                      {label(key)} (
+                      {data.rows.filter((row) => matches(row, key)).length})
+                    </option>
+                  ))}
                 </select>
               </label>
             </div>
@@ -475,20 +512,43 @@ export default function InventoryPage(
                                 {label("unpriced")}: {row.unknown}
                               </small>
                             )}
+                            {isSecondHand(row) && (
+                              <small>
+                                {label(
+                                  "review_" + (row.opening_review || "none"),
+                                )}
+                              </small>
+                            )}
                           </td>
                           <td>
                             <div className="supplier-actions">
                               <button
                                 className="supplier-icon"
                                 type="button"
-                                title={label("open")}
-                                aria-label={label("open") + " : " + row.sku}
+                                title={label(
+                                  matches(row, "toReview")
+                                    ? "regularize"
+                                    : "open",
+                                )}
+                                aria-label={
+                                  label(
+                                    matches(row, "toReview")
+                                      ? "regularize"
+                                      : "open",
+                                  ) +
+                                  " : " +
+                                  row.sku
+                                }
                                 onClick={() => {
                                   setSelected(row);
                                   setMessage("");
                                 }}
                               >
-                                <SlidersHorizontal size={17} />
+                                {matches(row, "toReview") ? (
+                                  <FileCheck2 size={17} />
+                                ) : (
+                                  <SlidersHorizontal size={17} />
+                                )}
                               </button>
                             </div>
                           </td>
@@ -527,7 +587,9 @@ export default function InventoryPage(
                 row={selected}
                 defaultThreshold={data.defaultThreshold}
                 close={() => setSelected(null)}
-                saved={() => refresh(selected.sku)}
+                saved={(msg = "saved") =>
+                  refresh(selected.sku + " · " + label(msg))
+                }
               />
             )}
           </>

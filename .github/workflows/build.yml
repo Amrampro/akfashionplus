@@ -5,19 +5,47 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
     concurrency: deploy-akfashionplus
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MARIADB_ROOT_PASSWORD: akf-ci-only
+        ports:
+          - "127.0.0.1:33067:3306"
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=15
 
     steps:
       - name: Recuperer le code
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Installer Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "24"
+
+      - name: Tester API et migration sur une base temporaire
+        working-directory: ./api
+        env:
+          AKF_TEST_DB_PORT: "33067"
+          AKF_TEST_DB_PASSWORD: akf-ci-only
+        run: |
+          if ! command -v mysqldump >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y mariadb-client
+          fi
+          npm ci
+          node --experimental-vm-modules --test tests/*.test.js
 
       - name: Installer les dependances du web
         working-directory: ./webapp
@@ -51,28 +79,29 @@ jobs:
           "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}" \
           "echo 'Connexion SSH GitHub -> Plesk OK'"
 
-      # Opt-in for an existing installation. Keep this variable unset for
-      # manual imports. Never execute historical SQL dumps during deployment.
+      # Only apply incremental migrations on the existing installation.
+      # In manual mode, refuse to publish code requiring an absent migration.
       - name: Sauvegarder et migrer la base avant le deploiement
-        if: ${{ vars.ENABLE_DB_MIGRATIONS == 'true' }}
         working-directory: ./api
+        env:
+          ENABLE_DB_MIGRATIONS: ${{ vars.ENABLE_DB_MIGRATIONS }}
         run: |
+          mode=--existing-only
+          if [ "$ENABLE_DB_MIGRATIONS" = "false" ]; then mode="$mode --verify-only"; fi
           rsync -azR -e "ssh -i ~/.ssh/github_akfashionplus" \
-            scripts/migrate.mjs migrations/gestion-commerciale.sql \
+            scripts/migrate.mjs migrations/commercial_*.sql \
             "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}:${{ secrets.SERVER_PATH }}/"
           ssh -i ~/.ssh/github_akfashionplus \
             "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}" \
-            "export PATH=/var/www/vhosts/akfashionplus.com/.nodenv/bin:/var/www/vhosts/akfashionplus.com/.nodenv/shims:\$PATH && export NODENV_VERSION=24 && cd ${{ secrets.SERVER_PATH }} && node scripts/migrate.mjs"
+            "export PATH=/var/www/vhosts/akfashionplus.com/.nodenv/bin:/var/www/vhosts/akfashionplus.com/.nodenv/shims:\$PATH && export NODENV_VERSION=24 && cd ${{ secrets.SERVER_PATH }} && node scripts/migrate.mjs $mode"
 
       - name: Deployer API vers Plesk
+        working-directory: ./api
         run: |
-          rsync -avz --delete \
-            --exclude=".env" \
-            --exclude="node_modules/" \
-            --exclude="uploads/" \
-            --exclude=".akfashionplus/" \
+          rsync -az --delay-updates \
+            --exclude=".env*" --exclude="uploads/" --exclude=".akfashionplus/" \
             -e "ssh -i ~/.ssh/github_akfashionplus" \
-            ./api/ \
+            src dist scripts migrations package.json package-lock.json \
             "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}:${{ secrets.SERVER_PATH }}/"
 
       - name: Installer les dependances backend
@@ -87,5 +116,9 @@ jobs:
           "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}" \
           "cd ${{ secrets.SERVER_PATH }} && mkdir -p tmp && touch tmp/restart.txt"
 
-      - name: Deployment termine
-        run: echo "AK Fashion Plus deployment completed successfully"
+      - name: Verifier le site, la base et la version du web
+        run: |
+          curl --retry 6 --retry-all-errors --retry-delay 4 --max-time 20 -fsS https://akfashionplus.com/health | jq -e '.success == true and .data.status == "ok"'
+          asset=$(grep -oE '/assets/index-[a-zA-Z0-9_-]+\.js' api/dist/index.html | head -1)
+          test -n "$asset"
+          curl --retry 4 --retry-all-errors --retry-delay 3 --max-time 20 -fsS "https://akfashionplus.com/?deploy=$GITHUB_SHA" | grep -Fq "$asset"

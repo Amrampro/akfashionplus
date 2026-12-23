@@ -1,5 +1,6 @@
 import { createHmac } from "node:crypto";
 import { db } from "../config/database.js";
+import { coveredByOpeningReview } from "../models/openingLot.model.js";
 import { checkCompany, moloniRequest, readList } from "./moloni.service.js";
 import { fiscalSettings } from "./moloniFiscal.service.js";
 
@@ -251,6 +252,11 @@ async function synchronize(connection, companyId, actor, input, write, signal) {
     [companyId, kind, id],
   );
   if (!row) return error("sync.missing");
+  // A second-hand label alone is not evidence for a margin-scheme product.
+  if (write && kind === "variant" && row.sale_enabled && row.condition_type === "second_hand") {
+    if (!(await coveredByOpeningReview(connection, id)))
+      return error("sync.m13Review");
+  }
   const prepared =
     kind !== "variant"
       ? await partyData(row, kind, signal)
