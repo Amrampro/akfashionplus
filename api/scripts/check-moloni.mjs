@@ -444,9 +444,9 @@ async function inspect() {
   if (!validCompany || !key) return;
   if (!check(env.DB_NAME && env.DB_USER, "Base de donnees explicite")) return;
   const [markers] = await db.execute(
-    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015','commercial_016','commercial_017')",
+    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015','commercial_016','commercial_017','commercial_018')",
   );
-  if (!check(markers.length === 4, "Migrations commercial_014 a commercial_017")) return;
+  if (!check(markers.length === 5, "Migrations commercial_014 a commercial_018")) return;
   const [roles] = await db.execute(
     "SELECT role FROM commercial_role_permissions WHERE permission='moloni.manage'",
   );

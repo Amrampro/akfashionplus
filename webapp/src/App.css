@@ -6299,7 +6299,8 @@ textarea:focus {
   .ak-counts button strong { font-size: 18px; }
 }
 .moloni-page .finance-switch { flex-wrap: wrap; }
-.saft-controls, .saft-download, .saft-state {
+.saft-controls, .saft-download, .saft-state, .saft-mail-button,
+.saft-file dd, .saft-mail .table-actions button {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -6335,9 +6336,9 @@ textarea:focus {
 .saft-history h3 { margin: 0; font-size: 19px; }
 .saft-history [role="status"]:empty { display: none; }
 .saft-state { font-weight: 700; }
-.saft-state.failed { color: #962929; }
+.saft-history .saft-state:is(.failed, .unknown) { color: #962929; }
 .saft-state.ready svg { color: #896300; }
-.saft-download {
+.saft-download, .saft-mail-button {
   color: white;
   background: var(--ak-navy);
   padding: 9px 12px;
@@ -6348,13 +6349,51 @@ textarea:focus {
   font-weight: 700;
 }
 
-.saft-download svg { flex-shrink: 0; }
+.saft-mail-button {
+  border: 1px solid var(--ak-gold);
+  color: var(--ak-navy);
+  background: white;
+}
+
+.saft-mail-button:hover:not(:disabled) { background: #fff8e4; }
+.saft-action svg { flex-shrink: 0; }
 .saft-download:hover:not(:disabled) { background: #233c76; }
+.saft-history .saft-action small { max-width: 24ch; }
+.saft-mail { width: min(540px, calc(100% - 24px)); }
+.saft-mail .saft-file {
+  grid-template-columns: minmax(0, 1fr) auto;
+  background: #f4f6fa;
+  padding: 14px;
+  border-radius: 6px;
+}
+.saft-file dd { font-size: 15px; }
+.saft-review.supplier-facts { grid-template-columns: minmax(0,1fr); }
+.saft-previous, .saft-mail p { font-size: 14px; line-height: 1.5; }
+.saft-mail label { display: grid; gap: 7px; font-size: 14px; font-weight: 700; }
+.saft-mail input {
+  padding: 10px 12px;
+  border: 1px solid var(--ak-line);
+  border-radius: 6px;
+  color: var(--ak-navy);
+  font-size: 16px;
+  min-height: 44px;
+}
+.saft-mail .table-actions .saft-confirm {
+  background: var(--ak-navy);
+  border-color: var(--ak-navy);
+  color: white;
+}
+.saft-mail .table-actions button { min-height: 42px; justify-content: center; }
 @media (max-width: 760px) {
   .saft-controls { width: 100%; }
   .saft-controls label { flex: 1 1 auto; }
   .saft-controls button { width: 100%; justify-content: center; }
-  .saft-history td:last-child { grid-column: 1 / -1; }
+  .saft-history td.saft-action { grid-column: 1 / -1; }
+  .saft-history .saft-action small { max-width: 100%; }
+}
+@media (max-width: 480px) {
+  .saft-mail .saft-file { grid-template-columns: minmax(0,1fr); }
+  .saft-mail .table-actions button { width: 100%; }
 }
 @media(max-width: 760px) {
   .ak-billing fieldset, .ak-sync-entry { grid-template-columns: minmax(0, 1fr); gap: 10px; }

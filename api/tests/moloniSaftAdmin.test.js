@@ -5,9 +5,11 @@ import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import express from "express";
 import mysql from "mysql2/promise";
+import nodemailer from "nodemailer";
 import { db } from "../src/config/database.js";
 import router from "../src/routes/moloni.routes.js";
 import { signToken } from "../src/utils/jwt.js";
+import { validRecipient } from "../src/services/moloniSaftMail.service.js";
 import {
   lastClosedMonth,
   monthRange,
@@ -27,6 +29,25 @@ test("SAF-T: only closed Lisbon calendar months are accepted", (t) => {
   assert.equal(lastClosedMonth(), "2025-12");
 });
 
+test("SAF-T: only a single plain accountant email address is allowed", () => {
+  assert.ok(validRecipient("finance+saft@office.example.org"));
+  for (const address of [
+    "a@example.org,b@example.org",
+    "a@example.org; b@example.org",
+    "a@example.org\r\nBcc: other@example.org",
+    "finance <a@example.org>",
+    "a@example.org\n",
+    "a..b@example.org",
+    "@example.org",
+    "a@localhost",
+    "a@-invalid.com",
+    ["a@example.org"],
+    { address: "a@example.org" },
+    null,
+  ])
+    assert.equal(validRecipient(address), false);
+});
+
 const port = Number(process.env.AKF_TEST_DB_PORT);
 test(
   "SAF-T: administration via HTTP and isolated MariaDB",
@@ -38,6 +59,10 @@ test(
       MOLONI_COMPANY_ID: "2",
       MOLONI_API_KEY: "apik:fake:secret",
       MOLONI_INVOICE_MODE: "off",
+      SMTP_HOST: "smtp.invalid",
+      SMTP_FROM: "sender@example.org",
+      SMTP_USER: "",
+      SMTP_PASSWORD: "",
     };
     t.after(() => {
       process.env = env;
@@ -68,15 +93,21 @@ test(
       new URL("../migrations/commercial_017.sql", import.meta.url),
       "utf8",
     );
+    const mailMigration = await readFile(
+      new URL("../migrations/commercial_018.sql", import.meta.url),
+      "utf8",
+    );
     await pool.query(`
     CREATE TABLE users (id BIGINT UNSIGNED PRIMARY KEY, first_name TEXT, last_name TEXT,
       role TEXT, status TEXT, branch_id INT, preferred_language TEXT);
     INSERT INTO users VALUES (1,'Admin','Test','admin','active',NULL,'pt'),(2,'Test','Client','customer','active',NULL,'pt');
+    INSERT INTO users VALUES (3,'Mail','Admin','admin','active',NULL,'pt'), (4,'Other','Admin','admin','active',NULL,'pt');
     CREATE TABLE commercial_role_permissions (role TEXT, permission TEXT);
     CREATE TABLE moloni_connections (company_id INT PRIMARY KEY, enabled TINYINT);
     INSERT INTO moloni_connections VALUES (2,1);
     CREATE TABLE schema_migrations (version VARCHAR(50) PRIMARY KEY);
     ${migration}
+    ${mailMigration}
   `);
     const app = express();
     app.use(express.json(), router);
@@ -98,6 +129,32 @@ test(
       );
     }
 
+    // Build the actual MIME message in memory; no SMTP connection, even on failure.
+    const stream = nodemailer.createTransport({
+      streamTransport: true,
+      buffer: true,
+    });
+    const messages = [];
+    let behavior = "accept";
+    let transportOptions;
+    t.mock.method(nodemailer, "createTransport", (options) => {
+      transportOptions = options;
+      return {
+        sendMail: async (mail) => {
+          const info = await stream.sendMail(mail);
+          messages.push(info);
+          if (behavior === "refuse")
+            throw Object.assign(new Error("private smtp error"), {
+              responseCode: 550,
+            });
+          if (behavior === "timeout")
+            throw Object.assign(new Error("private smtp error"), {
+              code: "ETIMEDOUT",
+            });
+          return { accepted: info.envelope.to };
+        },
+      };
+    });
     const calls = [];
     const path = "/privateassets/file/saft.xml";
     const xml =
@@ -142,12 +199,25 @@ test(
       return Response.json({ data: { [op]: { data } } });
     });
     const body = { companyId: 2, month: "2025-11" };
+    const mail = {
+      ...body,
+      recipient: "accounting@example.org",
+      confirmed: true,
+      previousId: null,
+    };
+    const send = (patch = {}, actor = 3) =>
+      call("/1/send", { ...mail, ...patch }, actor);
+    const latest = async () =>
+      (await (await call()).json()).data.rows.find((row) => row.id === 1);
     await t.test(
       "authentication, administrator, explicit grant, input and disabled connection",
       async () => {
         assert.equal((await call("", undefined, 0)).status, 401);
         assert.equal((await call("", body, 2)).status, 403);
         assert.equal((await call("/1/download")).status, 403);
+        assert.equal((await send({}, 0)).status, 401);
+        assert.equal((await send({}, 2)).status, 403);
+        assert.equal((await send()).status, 403);
         await pool.query(
           "INSERT INTO commercial_role_permissions VALUES ('admin','moloni.manage')",
         );
@@ -242,6 +312,114 @@ test(
           "SELECT provider_reference FROM moloni_saft_exports WHERE id=2",
         );
         assert.equal(failed.provider_reference, null);
+      },
+    );
+    await t.test(
+      "mail requires confirmation, exact company, month, single recipient, ready export and configured SMTP",
+      async () => {
+        assert.equal(messages.length, 0);
+        calls.length = 0;
+        assert.equal((await send({ confirmed: false })).status, 422);
+        assert.equal((await send({ companyId: 9 })).status, 409);
+        assert.equal((await send({ month: "2025-12" })).status, 409);
+        assert.equal(
+          (await send({ recipient: "x@example.org,copy@example.org" })).status,
+          422,
+        );
+        assert.equal((await send({ cc: "other@example.org" })).status, 422);
+        assert.equal((await call("/2/send", mail, 3)).status, 404);
+        await pool.query("UPDATE moloni_connections SET enabled=0");
+        assert.equal((await send()).status, 409);
+        await pool.query("UPDATE moloni_connections SET enabled=1");
+        process.env.SMTP_HOST = "";
+        assert.equal((await send()).status, 503);
+        process.env.SMTP_HOST = "smtp.invalid";
+        assert.deepEqual(calls, []);
+        assert.equal((await latest()).deliveryId, null);
+      },
+    );
+    await t.test(
+      "mail validation blocks a changed XML and never contacts SMTP",
+      async () => {
+        const changed = await send();
+        assert.equal(changed.status, 502);
+        const row = await latest();
+        assert.equal(row.deliveryStatus, "failed");
+        assert.equal(row.deliveryFailure, "moloni.saft.invalidFile");
+        assert.equal(messages.length, 0);
+        media = xml;
+      },
+    );
+    await t.test(
+      "two admins confirming the same export send exactly one verified XML, without issuance",
+      async () => {
+        calls.length = 0;
+        const { deliveryId: previousId, downloadedAt } = await latest();
+        const responses = await Promise.all([
+          send({ previousId }),
+          send({ previousId }, 4),
+        ]);
+        assert.deepEqual(responses.map((r) => r.status).sort(), [200, 409]);
+        assert.equal((await send({ previousId }, 4)).status, 409);
+        assert.deepEqual(calls, ["company", "getSAFTXMLToken", "media"]);
+        assert.equal(messages.length, 1);
+        assert.equal(transportOptions.requireTLS, true);
+        assert.equal(transportOptions.disableFileAccess, true);
+        assert.equal(transportOptions.disableUrlAccess, true);
+        assert.deepEqual(messages[0].envelope.to, [mail.recipient]);
+        const message = messages[0].message.toString();
+        assert.match(
+          message,
+          /Content-Type: application\/xml; name=SAF-T_PT_2025-11.xml/i,
+        );
+        assert.doesNotMatch(
+          message,
+          /privateassets|secret|temporary|Bcc:|Cc:/i,
+        );
+        const base64 = message.match(
+          /Content-Disposition: attachment; filename=SAF-T_PT_2025-11.xml\r?\n\r?\n([\s\S]+?)\r?\n--/i,
+        );
+        assert.ok(base64);
+        assert.deepEqual(Buffer.from(base64[1], "base64"), xml);
+        const row = await latest();
+        assert.equal(row.deliveryStatus, "accepted");
+        assert.equal(row.recipient, mail.recipient);
+        assert.ok(row.deliveryAt);
+        assert.match(row.sender, /^(Mail|Other) Admin$/);
+        assert.equal(row.downloadedAt, downloadedAt);
+        assert.equal(process.env.MOLONI_INVOICE_MODE, "off");
+      },
+    );
+    await t.test(
+      "SMTP refusal and uncertain response are separate, without retries or internal details",
+      async () => {
+        for (const [mode, expected] of [
+          ["refuse", "failed"],
+          ["timeout", "unknown"],
+        ]) {
+          behavior = mode;
+          const previousId = (await latest()).deliveryId;
+          const result = await send({ previousId }, 4);
+          assert.equal(result.status, 502);
+          assert.equal(
+            (await result.json()).message,
+            "moloni.saft.mail." + expected,
+          );
+          const row = await latest();
+          assert.equal(row.deliveryStatus, expected);
+          assert.doesNotMatch(
+            JSON.stringify(row),
+            /private smtp error|secret|AuditFile|privateassets/,
+          );
+        }
+        assert.equal(messages.length, 3);
+        const [rows] = await pool.query(
+          "SELECT status FROM moloni_saft_deliveries ORDER BY id",
+        );
+        assert.deepEqual(
+          rows.map((r) => r.status),
+          ["failed", "accepted", "failed", "unknown"],
+        );
       },
     );
   },

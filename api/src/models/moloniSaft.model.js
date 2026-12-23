@@ -8,9 +8,17 @@ export async function exportHistory(companyId, page) {
             UNIX_TIMESTAMP(e.completed_at)*1000 AS completedAt,
             UNIX_TIMESTAMP(e.last_download_at)*1000 AS downloadedAt,
             CONCAT_WS(' ',u.first_name,u.last_name) AS requester,
+            d.id AS deliveryId, d.recipient, d.failure AS deliveryFailure,
+            CONCAT_WS(' ',sender.first_name,sender.last_name) AS sender,
+            UNIX_TIMESTAMP(COALESCE(d.completed_at,d.requested_at))*1000 AS deliveryAt,
+            IF(d.status='sending' AND d.requested_at < NOW() - INTERVAL 5 MINUTE, 'unknown', d.status) AS deliveryStatus,
             IF(e.status='pending' AND e.requested_at < NOW() - INTERVAL 2 MINUTE, 'failed', e.status) AS status,
             e.failure
        FROM moloni_saft_exports e LEFT JOIN users u ON e.requested_by=u.id
+       LEFT JOIN moloni_saft_deliveries d ON d.id = (
+         SELECT id FROM moloni_saft_deliveries WHERE export_id=e.id ORDER BY id DESC LIMIT 1
+       )
+       LEFT JOIN users sender ON d.requested_by=sender.id
       WHERE e.company_id=:companyId ORDER BY e.id DESC LIMIT 11 OFFSET :offset`,
     { companyId, offset: (page - 1) * size },
   );
@@ -75,5 +83,53 @@ export function recordDownload(companyId, id) {
   return query(
     "UPDATE moloni_saft_exports SET last_download_at=NOW() WHERE company_id=:companyId AND id=:id",
     { companyId, id },
+  );
+}
+
+export function reserveDelivery(
+  companyId,
+  exportId,
+  actor,
+  { month, recipient, previousId },
+) {
+  // The dialog confirms a specific export and last attempt. Two confirmations
+  // of the same view cannot both send, even on different server processes.
+  return transaction(async (c) => {
+    const [[row]] = await c.execute(
+      `SELECT period_month AS month, provider_reference AS reference, digest
+         FROM moloni_saft_exports
+        WHERE company_id=? AND id=? AND status='ready' FOR UPDATE`,
+      [companyId, exportId],
+    );
+    if (!row) return { error: "moloni.saft.notFound" };
+    const [[last]] = await c.execute(
+      `SELECT id, status, requested_at < NOW() - INTERVAL 5 MINUTE AS expired
+         FROM moloni_saft_deliveries WHERE export_id=? ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+      [exportId],
+    );
+    if (
+      row.month !== month ||
+      (last?.id ?? null) !== previousId ||
+      (last?.status === "sending" && !last.expired)
+    )
+      return { error: "moloni.saft.changed" };
+    if (last?.status === "sending")
+      await c.execute(
+        "UPDATE moloni_saft_deliveries SET status='unknown' WHERE id=?",
+        [last.id],
+      );
+    const [delivery] = await c.execute(
+      "INSERT INTO moloni_saft_deliveries (export_id, requested_by, recipient) VALUES (?,?,?)",
+      [exportId, actor, recipient],
+    );
+    return { row, id: delivery.insertId };
+  });
+}
+
+export function completeDelivery(id, status, failure = null) {
+  return query(
+    `UPDATE moloni_saft_deliveries
+        SET status=:status, completed_at=NOW(), failure=:failure WHERE id=:id`,
+    { id, status, failure },
   );
 }

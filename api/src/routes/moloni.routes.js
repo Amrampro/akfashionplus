@@ -23,6 +23,7 @@ import {
   retrieveSaft,
   SaftError,
 } from "../services/moloniSaft.service.js";
+import { sendSaft, validRecipient } from "../services/moloniSaftMail.service.js";
 import {
   availableExport,
   exportHistory,
@@ -121,6 +122,7 @@ router.get("/saft", async (req, res) => {
   return ok(res, {
     companyId,
     lastMonth: lastClosedMonth(),
+    mailConfigured: !!process.env.SMTP_HOST?.trim(),
     ...(await exportHistory(companyId, page)),
   });
 });
@@ -169,11 +171,32 @@ router.post("/saft", async (req, res) => {
   return ok(res, { id, month, invoices: result.invoices });
 });
 
-router.get("/saft/:id/download", async (req, res) => {
-  const { companyId } = res.locals;
+router.use("/saft/:id", (req, res, next) => {
   const { id } = req.params;
   if (!/^[1-9]\d{0,15}$/.test(id) || !Number.isSafeInteger(Number(id)))
     return fail(res, 422, "moloni.invalid");
+  next();
+});
+
+router.post("/saft/:id/send", async (req, res) => {
+  const { companyId } = res.locals;
+  const body = req.body;
+  if (body?.companyId !== companyId)
+    return fail(res, 409, "moloni.mismatch");
+  if (Object.keys(body).length !== 5 || body.confirmed !== true ||
+      typeof body.month !== "string" ||
+      (body.previousId !== null && (!Number.isSafeInteger(body.previousId) || body.previousId < 1)))
+    return fail(res, 422, "moloni.invalid");
+  if (!validRecipient(body.recipient))
+    return fail(res, 422, "moloni.saft.invalidRecipient");
+  const result = await sendSaft(companyId, req.params.id, req.user.id, body);
+  if (result.error) return fail(res, result.status, result.error);
+  return ok(res, result);
+});
+
+router.get("/saft/:id/download", async (req, res) => {
+  const { companyId } = res.locals;
+  const { id } = req.params;
   const row = await availableExport(companyId, id);
   if (!row) return fail(res, 404, "moloni.saft.notFound");
   let result;

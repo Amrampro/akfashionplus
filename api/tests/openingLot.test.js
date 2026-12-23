@@ -163,14 +163,15 @@ test("opening stock integration", { skip: !port }, async (t) => {
       },
     });
   await t.test(
-    "deployment refuses missing baseline, backs up, applies 015 through 017 and skips replay",
+    "deployment refuses missing baseline, backs up, applies 015 through 018 and skips replay",
     async () => {
       assert.throws(migration, /Missing commercial_014/);
       await pool.query(
         "INSERT INTO schema_migrations VALUES ('commercial_014')",
       );
-      assert.match(migration(), /Backup:.*\s+Applied: commercial_015\s+Applied: commercial_016\s+Applied: commercial_017/);
-      assert.match(migration(), /Already applied: commercial_017/);
+      assert.match(migration(), /Backup:.*\s+Applied: commercial_015\s+Applied: commercial_016\s+Applied: commercial_017\s+Applied: commercial_018/);
+      assert.match(migration(), /Already applied: commercial_018/);
+      assert.deepEqual((await pool.query("SELECT * FROM moloni_saft_deliveries"))[0], []);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_saft_exports"))[0], []);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_product_queue"))[0], []);
     },
