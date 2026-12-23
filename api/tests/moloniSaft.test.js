@@ -57,6 +57,7 @@ test("SAF-T: no issuance, no email, wait for the new export, download once witho
     process.env = env;
   });
   let generated = false;
+  let nested = false;
   const note = {
     notificationId: 7,
     company: { companyId: 2 },
@@ -84,7 +85,16 @@ test("SAF-T: no issuance, no email, wait for the new export, download once witho
       data = generated
         ? [
             { ...note, notificationId: 9, company: { companyId: 3 } },
-            { ...note, notificationId: 8, path },
+            {
+              ...note,
+              notificationId: 8,
+              path: nested ? null : path,
+              extraParams: nested
+                ? JSON.stringify({
+                    file: { fullPath: path, filename: "display.xml" },
+                  })
+                : null,
+            },
             note,
           ]
         : [note];
@@ -112,4 +122,9 @@ test("SAF-T: no issuance, no email, wait for the new export, download once witho
     calls.map((c) => c[0]),
     ["company", "notifications", "getSAFTXMLToken", "media"],
   );
+  nested = true;
+  calls.length = 0;
+  assert.equal(await diagnostic(["--latest=2025-11"]), true);
+  assert.deepEqual(calls[2], ["getSAFTXMLToken", { id: 2, path }]);
+  assert.equal(calls.length, 4);
 });
