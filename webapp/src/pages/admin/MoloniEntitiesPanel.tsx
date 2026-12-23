@@ -2,6 +2,8 @@ import { useContext, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  CircleCheck,
+  CircleAlert,
   Download,
   Eye,
   RefreshCw,
@@ -17,6 +19,7 @@ type Entry = Choice & {
   description: string;
   remoteId: number | null;
   syncedAt: number | null;
+  m13?: { lotId: number | null; blockers: string[] };
 };
 type Options = { categories: Choice[]; units: Choice[] };
 type List = {
@@ -49,7 +52,8 @@ export default function MoloniEntitiesPanel({
 }: Props) {
   const { t, language } = useContext(LanguageContext);
   const label = (k: string) => t["moloni.sync." + k];
-  const [kind, setKind] = useState("variant");
+  const [tab, setTab] = useState("variant");
+  const kind = tab === "m13" ? "variant" : tab;
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState("");
   const [term, setTerm] = useState("");
@@ -64,6 +68,7 @@ export default function MoloniEntitiesPanel({
   const { data, error } = useAdminData<List>(
     "/moloni/entities?kind=" +
       kind +
+      (tab === "m13" ? "&m13=1" : "") +
       "&page=" +
       page +
       "&search=" +
@@ -91,6 +96,8 @@ export default function MoloniEntitiesPanel({
   }
   async function run(action: "preview" | "sync" | "options", id?: number) {
     if (disabled) return;
+    if (id && data?.items.find((row) => row.id === id)?.m13?.blockers.length)
+      return;
     const body =
       action === "options"
         ? { companyId }
@@ -124,7 +131,9 @@ export default function MoloniEntitiesPanel({
         setVersion((v) => v + 1);
       }
     } catch (e) {
-      setFailure(e instanceof Error ? e.message : "moloni.unavailable");
+      const message = e instanceof Error ? e.message : "moloni.unavailable";
+      if (message === "moloni.sync.m13Review") setVersion((v) => v + 1);
+      setFailure(message);
     } finally {
       setLocked(false);
       setBusy(false);
@@ -133,14 +142,14 @@ export default function MoloniEntitiesPanel({
   return (
     <div className="ak-sync">
       <div className="finance-switch" role="group" aria-label={label("title")}>
-        {["variant", "customer", "supplier"].map((key) => (
+        {["variant", "m13", "customer", "supplier"].map((key) => (
           <button
             key={key}
             type="button"
             disabled={busy}
-            aria-pressed={kind === key}
+            aria-pressed={tab === key}
             onClick={() => {
-              setKind(key);
+              setTab(key);
               setPage(1);
               setSearch("");
               setTerm("");
@@ -253,19 +262,52 @@ export default function MoloniEntitiesPanel({
             <small>
               #{row.id} · {row.description}
             </small>
+            {row.m13 && (
+              <div
+                className={
+                  "ak-m13" + (row.m13.blockers.length ? " is-blocked" : "")
+                }
+                id={"lot-check-" + row.id}
+              >
+                <strong>
+                  {row.m13.blockers.length ? (
+                    <CircleAlert size={15} />
+                  ) : (
+                    <CircleCheck size={15} />
+                  )}
+                  {label(row.m13.blockers.length ? "m13Blocked" : "m13Ready")}
+                  {row.m13.lotId != null &&
+                    " · " + label("m13Lot") + " #" + row.m13.lotId}
+                </strong>
+                {row.m13.blockers.length > 0 && (
+                  <ul>
+                    {row.m13.blockers.map((reason) => (
+                      <li key={reason}>
+                        {label("m13." + reason) || label("m13Review")}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
           </div>
           <div>
             {row.remoteId ? "Moloni #" + row.remoteId : label("unlinked")}
             {row.syncedAt && <small>{dates.format(row.syncedAt)}</small>}
           </div>
           <button
-            disabled={disabled || (variant && (!unit || !category))}
+            aria-describedby={row.m13 ? "lot-check-" + row.id : undefined}
+            disabled={
+              disabled ||
+              !!row.m13?.blockers.length ||
+              (variant && (!unit || !category))
+            }
             onClick={() => run("preview", row.id)}
           >
             <Eye size={16} />
             {label("preview")}
           </button>
-          {preview?.id === row.id && (
+          {preview?.id === row.id && !row.m13?.blockers.length && (
             <div className="ak-sync-preview" role="status">
               <div>
                 <strong>

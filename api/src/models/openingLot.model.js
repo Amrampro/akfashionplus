@@ -46,22 +46,62 @@ export function reviewForLot(id) {
   ).then(([review]) => review ?? null);
 }
 
-export async function coveredByOpeningReview(connection, variantId) {
-  const [[coverage]] = await connection.execute(
-    `SELECT v.id
-     FROM product_variants v JOIN stock_lots l ON l.product_variant_id=v.id
-     JOIN opening_lot_reviews r ON r.lot_id=l.id AND r.review_status='m13'
-     JOIN commercial_documents d ON d.id=r.document_id AND d.lot_id=l.id
-     JOIN commercial_document_files f ON f.document_id=d.id
-     WHERE v.id=? AND l.source='opening' AND l.unit_cost_eur=r.unit_price_eur
-       AND v.stock_quantity>0 AND l.remaining_quantity=v.stock_quantity
-       AND r.acquisition_country='PT' AND r.seller_status IN ('private','margin_dealer')
-       AND d.document_type='evidence' AND d.sha256=SHA2(f.content,256)
-       AND NOT EXISTS (SELECT 1 FROM stock_lots other
-         WHERE other.product_variant_id=v.id AND other.id<>l.id AND other.remaining_quantity>0)`,
-    [variantId],
+// Only return operational reasons. The seller, file, purchase price and tax
+// evidence remain private to the inventory review.
+function lotBlockers(row) {
+  const issues = [];
+  if (!row.stock_quantity) issues.push("emptyStock");
+  if (row.reserved_quantity > row.stock_quantity) issues.push("overReserved");
+  if (!row.lot_id) return [...issues, "noOpening"];
+  if (row.mixed) issues.push("otherLots");
+  if (row.remaining_quantity !== row.stock_quantity && !row.mixed)
+    issues.push("quantityMismatch");
+  if (!row.review_status) return [...issues, "undocumented"];
+  if (row.review_status === "excluded") issues.push("excluded");
+  else if (row.review_status !== "m13" || !row.reviewed) issues.push("pending");
+  if (!row.in_scope) issues.push("scope");
+  if (!row.proof_ok) issues.push("proof");
+  if (row.review_status === "m13" && !row.cost_ok) issues.push("cost");
+  return issues;
+}
+
+// One read per page. The opening lot is unique per variant. Both the preview
+// and the actual write repeat this query instead of trusting the page state.
+export async function openingReviewChecks(connection, ids) {
+  if (ids?.length === 0) return new Map();
+  const [rows] = await connection.execute(
+    `SELECT v.id,v.stock_quantity,v.reserved_quantity,l.id AS lot_id,l.remaining_quantity,
+       r.review_status, (r.reviewed_by IS NOT NULL AND r.reviewed_at IS NOT NULL) AS reviewed,
+       (r.acquisition_country='PT' AND r.seller_status IN ('private','margin_dealer')
+        AND r.acquired_on<=DATE(l.received_at)) AS in_scope,
+       (l.unit_cost_eur=r.unit_price_eur AND r.unit_price_eur>0) AS cost_ok,
+       (d.sha256=SHA2(f.content,256) AND OCTET_LENGTH(f.content)>0) AS proof_ok,
+       EXISTS (SELECT 1 FROM stock_lots other
+         WHERE other.product_variant_id=v.id AND other.source<>'opening'
+           AND other.remaining_quantity>0) AS mixed
+     FROM product_variants v JOIN products p ON p.id=v.product_id
+     LEFT JOIN stock_lots l ON l.product_variant_id=v.id AND l.source='opening'
+     LEFT JOIN opening_lot_reviews r ON r.lot_id=l.id
+     LEFT JOIN commercial_documents d ON d.id=r.document_id AND d.lot_id=l.id
+       AND d.document_type='evidence'
+     LEFT JOIN commercial_document_files f ON f.document_id=d.id
+     WHERE p.status='active' AND v.status='active' AND p.sale_enabled=1
+       AND p.condition_type='second_hand'
+       ${ids ? "AND v.id IN (" + ids.map(() => "?").join(",") + ")" : ""}
+     ORDER BY v.id`,
+    ids ?? [],
   );
-  return Boolean(coverage);
+  return new Map(
+    rows.map((row) => [
+      row.id,
+      { lotId: row.lot_id, blockers: lotBlockers(row) },
+    ]),
+  );
+}
+
+export async function coveredByOpeningReview(connection, variantId) {
+  const checks = await openingReviewChecks(connection, [variantId]);
+  return checks.get(variantId)?.blockers.length === 0;
 }
 
 // Lock in the same order as fulfillment. Do not touch reservations, movements,

@@ -176,10 +176,11 @@ router.use("/entities", (req, res, next) => {
   return kind === "supplier" ? suppliers(req, res, next) : next();
 });
 router.get("/entities", async (req, res) => {
-  const { kind, search = "" } = req.query;
+  const { kind, search = "", m13 } = req.query;
   const page = Number(req.query.page ?? 1);
   if (
     !validKind(kind) ||
+    (m13 !== undefined && (m13 !== "1" || kind !== "variant")) ||
     typeof search !== "string" ||
     search.length > 100 ||
     !Number.isInteger(page) ||
@@ -189,7 +190,7 @@ router.get("/entities", async (req, res) => {
     return fail(res, 422, "moloni.invalid");
   return ok(
     res,
-    await listEntities(moloniConfig().companyId, kind, search.trim(), page),
+    await listEntities(moloniConfig().companyId, kind, search.trim(), page, m13 === "1"),
   );
 });
 

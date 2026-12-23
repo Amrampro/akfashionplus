@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { db } from "../config/database.js";
-import { coveredByOpeningReview } from "../models/openingLot.model.js";
+import { coveredByOpeningReview, openingReviewChecks } from "../models/openingLot.model.js";
 import { checkCompany, moloniRequest, readList } from "./moloni.service.js";
 import { fiscalSettings } from "./moloniFiscal.service.js";
 
@@ -40,20 +40,29 @@ const sources = {
   },
 };
 
-export async function listEntities(companyId, kind, search, page) {
+export async function listEntities(companyId, kind, search, page, m13Only = false) {
   const s = sources[kind];
+  const secondHand = "p.sale_enabled=1 AND p.condition_type='second_hand'";
   const [rows] = await db.execute(
     `SELECT ${s.id} AS id,${s.name} AS name,${s.description} AS description,
+     ${kind === "variant" ? "(" + secondHand + ") AS usedSale," : ""}
      l.remote_id AS remoteId, UNIX_TIMESTAMP(l.synced_at)*1000 AS syncedAt
      FROM ${s.from} LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind=? AND l.local_id=${s.id}
      WHERE ${s.active} AND (LOCATE(?,${s.name}) OR LOCATE(?,${s.description}) OR ?='')
+     ${m13Only && kind === "variant" ? "AND " + secondHand : ""}
      ORDER BY ${s.id} DESC LIMIT 13 OFFSET ${(page - 1) * 12}`,
     [companyId, kind, search, search, search],
   );
+  const items = rows.slice(0, 12);
+  const checks = await openingReviewChecks(db, items.filter(r => r.usedSale).map(r => r.id));
+  for (const row of items) {
+    if (row.usedSale) row.m13 = checks.get(row.id) ?? { lotId: null, blockers: ["stale"] };
+    delete row.usedSale;
+  }
   return {
     companyId,
     writeEnabled: canWriteEntities(),
-    items: rows.slice(0, 12),
+    items,
     more: rows.length > 12,
   };
 }
@@ -93,6 +102,8 @@ async function productData(connection, companyId, row, input, signal) {
       ? "sale"
       : "second_hand";
   const rule = draft["PT." + item];
+  if (item === "second_hand" && (catalog?.zone !== "PT" || rule !== "exempt:M13"))
+    return error("sync.pricing");
   const vat = catalog?.vat.find((t) => "vat:" + t.id === rule);
   const exempt = catalog?.exemptions.find((t) => "exempt:" + t.code === rule);
   const price = row.sale_enabled ? row.salePrice : row.rentalPrice;
@@ -252,11 +263,12 @@ async function synchronize(connection, companyId, actor, input, write, signal) {
     [companyId, kind, id],
   );
   if (!row) return error("sync.missing");
-  // A second-hand label alone is not evidence for a margin-scheme product.
-  if (write && kind === "variant" && row.sale_enabled && row.condition_type === "second_hand") {
-    if (!(await coveredByOpeningReview(connection, id)))
-      return error("sync.m13Review");
-  }
+  const usedSale = kind === "variant" && row.sale_enabled && row.condition_type === "second_hand";
+  if (usedSale && !(await coveredByOpeningReview(connection, id)))
+    return error("sync.m13Review");
+  const company = await checkCompany(signal, false);
+  if (company.result) return company;
+  if (company.data.companyId !== companyId) return error("mismatch");
   const prepared =
     kind !== "variant"
       ? await partyData(row, kind, signal)
@@ -330,6 +342,9 @@ async function synchronize(connection, companyId, actor, input, write, signal) {
     [companyId],
   );
   if (!state?.enabled || !canWriteEntities()) return error("paused");
+  // Stock may have changed while awaiting the remote catalogue and product.
+  if (usedSale && !(await coveredByOpeningReview(connection, id)))
+    return error("sync.m13Review");
   if (action === "create" || action === "update") {
     const creating = action === "create";
     const op = spec.entity + (creating ? "Create" : "Update");
@@ -379,11 +394,12 @@ export async function entityOperation(companyId, actor, input, operation) {
   const write = operation === "sync";
   if (write && !canWriteEntities()) return error("sync.readOnly");
   return withMoloniConnection(companyId, write, async (connection, signal) => {
+    if (operation !== "options")
+      return synchronize(connection, companyId, actor, input, write, signal);
     const company = await checkCompany(signal, false);
     if (company.result) return company;
     if (company.data.companyId !== companyId) return error("mismatch");
-    if (operation === "options") return options(companyId, signal);
-    return synchronize(connection, companyId, actor, input, write, signal);
+    return options(companyId, signal);
   });
 }
 

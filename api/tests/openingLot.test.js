@@ -7,8 +7,13 @@ import mysql from "mysql2/promise";
 import { db } from "../src/config/database.js";
 import { listStock } from "../src/models/inventory.model.js";
 import {
+  entityOperation,
+  listEntities,
+} from "../src/services/moloniEntities.service.js";
+import {
   acquisition,
   coveredByOpeningReview,
+  openingReviewChecks,
   reviewForLot,
   submitEvidence,
   validateEvidence,
@@ -166,6 +171,19 @@ test("opening stock integration", { skip: !port }, async (t) => {
   );
   const submit = (data) =>
     submitEvidence(1, { ...input, ...data }, file, actor);
+  const issues = async (id = 1) =>
+    (await openingReviewChecks(pool, [id])).get(id)?.blockers;
+  await t.test(
+    "M13 reports missing evidence without exposing seller or price",
+    async () => {
+      assert.deepEqual((await openingReviewChecks(pool)).get(1), {
+        lotId: 1,
+        blockers: ["undocumented"],
+      });
+      assert.equal((await openingReviewChecks(pool, [])).size, 0);
+      assert.equal(await coveredByOpeningReview(pool, 99), false);
+    },
+  );
   await t.test(
     "new product, stale numbers and incorrect lot cannot be changed",
     async () => {
@@ -191,6 +209,7 @@ test("opening stock integration", { skip: !port }, async (t) => {
     "pending, foreign, replaced and unverified evidence cannot authorize M13",
     async () => {
       const first = await submit({ acquisition_country: "AO" });
+      assert.deepEqual(await issues(), ["pending", "scope"]);
       await assert.rejects(decide(first.document_id), /lotScope/);
       const second = await submit({
         document_id: first.document_id,
@@ -213,6 +232,7 @@ test("opening stock integration", { skip: !port }, async (t) => {
         [document_id],
       );
       await assert.rejects(decide(document_id), /lotProof/);
+      assert.deepEqual(await issues(), ["pending", "proof"]);
       await pool.execute(
         "UPDATE commercial_document_files SET content=? WHERE document_id=?",
         [file.buffer, document_id],
@@ -297,6 +317,117 @@ test("opening stock integration", { skip: !port }, async (t) => {
         [0, 0, 0, "excluded"],
       );
       assert.equal(await coveredByOpeningReview(pool, 2), false);
+      assert.deepEqual(await issues(2), ["emptyStock", "excluded"]);
+    },
+  );
+  await t.test(
+    "M13 catches changes to validated lots, costs, files, balances and reservations",
+    async () => {
+      assert.deepEqual(await issues(), []);
+      await pool.query("UPDATE stock_lots SET unit_cost_eur=20 WHERE id=1");
+      assert.deepEqual(await issues(), ["cost"]);
+      await pool.query(
+        "UPDATE stock_lots SET unit_cost_eur=10.1234,remaining_quantity=11 WHERE id=1",
+      );
+      assert.deepEqual(await issues(), ["quantityMismatch"]);
+      await pool.query(
+        "UPDATE product_variants SET reserved_quantity=13 WHERE id=1",
+      );
+      assert.deepEqual(await issues(), ["overReserved", "quantityMismatch"]);
+      await pool.query(
+        "UPDATE product_variants SET reserved_quantity=1 WHERE id=1",
+      );
+      await pool.query(
+        "UPDATE stock_lots SET remaining_quantity=12 WHERE id=1",
+      );
+      await pool.execute(
+        "UPDATE commercial_document_files SET content='bad' WHERE document_id=?",
+        [document_id],
+      );
+      assert.deepEqual(await issues(), ["proof"]);
+      await pool.execute(
+        "UPDATE commercial_document_files SET content=? WHERE document_id=?",
+        [file.buffer, document_id],
+      );
+      assert.deepEqual(await issues(), []);
+      await pool.query(`
+      INSERT INTO inventory_movements VALUES (1);
+      INSERT INTO stock_adjustments VALUES (1);
+      INSERT INTO stock_lots(id,product_variant_id,source,received_at,initial_quantity,remaining_quantity,adjustment_id,movement_id)
+        VALUES(3,1,'adjustment','2020-03-01',1,1,1,1);
+      UPDATE product_variants SET stock_quantity=13 WHERE id=1;
+    `);
+      assert.deepEqual(await issues(), ["otherLots"]);
+      assert.equal(await coveredByOpeningReview(pool, 1), false);
+    },
+  );
+  await t.test(
+    "M13 search excludes new and rental-only variants; general list retains them",
+    async () => {
+      await pool.query(`
+      ALTER TABLE products ADD rental_enabled INT DEFAULT 0, ADD sale_price_eur DECIMAL(12,2),
+        ADD rental_price_per_day_eur DECIMAL(12,2);
+      INSERT INTO products (id,name_pt,status,sale_enabled,condition_type,rental_enabled)
+        VALUES (2,'new','active',1,'new',0),(3,'rental','active',0,'second_hand',1);
+      INSERT INTO product_variants VALUES (3,1,0,0,'A-3',NULL,NULL,'active'),
+        (4,2,2,0,'B-4',NULL,NULL,'active'),(5,3,4,0,'B-5',NULL,NULL,'active');
+      ALTER TABLE product_variants ADD sale_price_eur DECIMAL(12,2),
+        ADD rental_price_per_day_eur DECIMAL(12,2);
+      CREATE TABLE moloni_entity_links (company_id INT,kind VARCHAR(20),local_id INT,remote_id INT,synced_at DATETIME);
+    `);
+      const all = await listEntities(1, "variant", "", 1);
+      assert.deepEqual(
+        all.items.map((r) => r.id),
+        [5, 4, 3, 2, 1],
+      );
+      assert.equal(all.items[0].m13, undefined);
+      assert.equal(all.items[1].m13, undefined);
+      const only = await listEntities(1, "variant", "", 1, true);
+      assert.deepEqual(
+        only.items.map((r) => r.id),
+        [3, 2, 1],
+      );
+      assert.deepEqual(only.items[0].m13, {
+        lotId: null,
+        blockers: ["emptyStock", "noOpening"],
+      });
+      assert.deepEqual(
+        (await listEntities(1, "variant", "A-2", 1, true)).items.map(
+          (r) => r.id,
+        ),
+        [2],
+      );
+      assert.equal(
+        (await listEntities(1, "variant", "", 2, true)).items.length,
+        0,
+      );
+    },
+  );
+  await t.test(
+    "a blocked lot stops preview and sync before any Moloni request or link",
+    async (t) => {
+      const previous = process.env;
+      process.env = { ...previous, MOLONI_ENTITY_WRITES_ENABLED: "true" };
+      t.after(() => {
+        process.env = previous;
+      });
+      const network = t.mock.method(globalThis, "fetch", () => {
+        throw Error("Unexpected request");
+      });
+      for (const action of ["preview", "sync"]) {
+        const result = await entityOperation(
+          1,
+          1,
+          { kind: "variant", id: 1, categoryId: 1, unitId: 1 },
+          action,
+        );
+        assert.equal(result.result, "sync.m13Review");
+      }
+      assert.equal(network.mock.callCount(), 0);
+      assert.equal(
+        (await pool.query("SELECT * FROM moloni_entity_links"))[0].length,
+        0,
+      );
     },
   );
 });

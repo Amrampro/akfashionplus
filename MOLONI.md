@@ -55,6 +55,12 @@ Le dossier reste en attente, modifiable avec un nouveau justificatif, sans valor
 
 La décision est journalisée et définitive. Elle ne modifie ni quantités, ni réservations, ni allocations historiques de coûts, ni règles d'émission. Un lot épuisé peut être documenté sans reconstituer le stock. La synchronisation M13 exige un stock positif intégralement couvert par le lot validé ; aucune synchronisation ni facture automatique n'est déclenchée ici.
 
+### Contrôle M13 avant synchronisation
+
+Dans **Moloni ON → Fiches → Contrôle M13**, rechercher la référence. Chaque variante de seconde main active à la vente indique le lot initial, si présent, et ses blocages. La liste générale reprend ces contrôles. « Lot vérifié » ne valide ni le reste du catalogue fiscal ni l'émission. Le contrôle utilise le stock physique, y compris les réservations ; une réservation normale ne constitue pas un écart. Un lot épuisé, un autre lot encore en stock, un justificatif manquant ou altéré et un coût incohérent empêchent l'envoi.
+
+Le diagnostic en lecture seule `npm run moloni:check -- --entities --m13` regroupe les identifiants locaux par motif. Les motifs se cumulent ; le total de variantes bloquées ne compte chaque variante qu'une fois. L'aperçu et l'envoi refont le contrôle côté serveur, sans reprendre les résultats affichés par le navigateur.
+
 ## 3. Valider avant l'ouverture
 
 1. Sur une installation isolée avec une société de test autorisée, ouvrir uniquement les droits nécessaires pour **Fiches** et associer les articles, clients et fournisseurs. Le mode `draft` crée de vrais brouillons distants. Ne pas le tester avec le trafic de la boutique.

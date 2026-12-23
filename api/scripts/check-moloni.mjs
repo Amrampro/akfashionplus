@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { db } from "../src/config/database.js";
+import { openingReviewChecks } from "../src/models/openingLot.model.js";
 import {
   checkCompany,
   firstIssueDate,
@@ -394,6 +395,22 @@ async function checkEntities(companyId) {
   console.log("[INFO] Occasion : variantes", stock.variants, "stock", stock.physical,
     "reserve", stock.reserved, "lots initiaux", stock.opening, "documentes", stock.documented,
     "valides M13", stock.approved);
+  const checks = await openingReviewChecks(db);
+  const reasons = new Map();
+  let blocked = 0;
+  for (const [id, { blockers }] of checks) {
+    if (blockers.length) blocked++;
+    for (const key of blockers) {
+      if (!reasons.has(key)) reasons.set(key, []);
+      reasons.get(key).push(id);
+    }
+  }
+  console.log("[INFO] M13 lots : controles", checks.size, "bloques", blocked,
+    "sans blocage de lot", checks.size - blocked);
+  for (const [key, ids] of reasons) {
+    console.log("[REVUE] M13", key, ":", ids.length,
+      process.argv.includes("--m13") ? "variantes " + ids.join(",") : "");
+  }
   await checkConsumer(companyId);
 }
 

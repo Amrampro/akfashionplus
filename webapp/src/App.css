@@ -6148,6 +6148,19 @@ textarea:focus {
   border-bottom: 1px solid var(--ak-line);
   overflow-wrap: anywhere;
 }
+.ak-sync-entry > button:disabled { opacity: .58; cursor: not-allowed; }
+.ak-m13 {
+  margin-top: 9px;
+  padding-left: 10px;
+  border-left: 3px solid #071846;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.ak-m13.is-blocked { border-color: #d8a123; }
+.ak-m13 strong { display: flex; align-items: center; gap: 6px; color: #071846; }
+.ak-m13 strong svg { flex: 0 0 auto; }
+.ak-m13.is-blocked strong { color: #804608; }
+.ak-m13 ul { margin: 3px 0 0; padding-left: 18px; color: #49556d; }
 .ak-sync-preview {
   grid-column: 1/-1;
   padding: 14px;
