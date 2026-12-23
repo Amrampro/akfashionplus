@@ -6299,6 +6299,63 @@ textarea:focus {
   .ak-counts button strong { font-size: 18px; }
 }
 .moloni-page .finance-switch { flex-wrap: wrap; }
+.saft-controls, .saft-download, .saft-state {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.saft-controls {
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.saft-controls label {
+  display: grid;
+  gap: 6px;
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.saft-controls select {
+  background: white;
+  color: var(--ak-navy);
+  min-height: 42px;
+  border: 1px solid var(--ak-line);
+  border-radius: 6px;
+  padding: 0 12px;
+}
+
+.saft-history {
+  grid-template-columns: minmax(0, 1fr);
+  font-variant-numeric: tabular-nums;
+}
+
+.saft-history h3 { margin: 0; font-size: 19px; }
+.saft-history [role="status"]:empty { display: none; }
+.saft-state { font-weight: 700; }
+.saft-state.failed { color: #962929; }
+.saft-state.ready svg { color: #896300; }
+.saft-download {
+  color: white;
+  background: var(--ak-navy);
+  padding: 9px 12px;
+  min-height: 40px;
+  font-size: 14px;
+  border: none;
+  border-radius: 6px;
+  font-weight: 700;
+}
+
+.saft-download svg { flex-shrink: 0; }
+.saft-download:hover:not(:disabled) { background: #233c76; }
+@media (max-width: 760px) {
+  .saft-controls { width: 100%; }
+  .saft-controls label { flex: 1 1 auto; }
+  .saft-controls button { width: 100%; justify-content: center; }
+  .saft-history td:last-child { grid-column: 1 / -1; }
+}
 @media(max-width: 760px) {
   .ak-billing fieldset, .ak-sync-entry { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .ak-sync { padding: 12px; }

@@ -2,6 +2,7 @@ import { useContext, useState, type ComponentProps } from "react";
 import {
   CircleCheck,
   CircleX,
+  FileDown,
   FileText,
   History,
   Package,
@@ -21,6 +22,7 @@ import MoloniInvoicesPanel from "./MoloniInvoicesPanel";
 import MoloniEntitiesPanel from "./MoloniEntitiesPanel";
 import MoloniPurchasesPanel from "./MoloniPurchasesPanel";
 import MoloniSpecialPanel from "./MoloniSpecialPanel";
+import MoloniSaftPanel from "./MoloniSaftPanel";
 
 type Connection = {
   companyId: number | null;
@@ -42,7 +44,7 @@ export default function MoloniPage(
   const [busy, setBusy] = useState<"toggle" | "test" | null>(null);
   const [feedback, setFeedback] = useState("");
   const [tab, selectTab] = useState<
-    "connection" | "fiscal" | "entities" | "invoices" | "purchases" | "special"
+    "connection" | "fiscal" | "entities" | "invoices" | "purchases" | "special" | "saft"
   >("invoices");
   const [target, setTarget] = useState<number>();
   function setTab(next: typeof tab, id?: number) {
@@ -95,6 +97,15 @@ export default function MoloniPage(
           </button>
           <button
             type="button"
+            aria-pressed={tab === "saft"}
+            disabled={!!busy || !data || locked}
+            onClick={() => setTab("saft")}
+          >
+            <FileDown size={16} aria-hidden />
+            SAF-T (PT)
+          </button>
+          <button
+            type="button"
             aria-pressed={tab === "connection"}
             disabled={locked}
             onClick={() => setTab("connection")}
@@ -139,7 +150,13 @@ export default function MoloniPage(
             {t["moloni.special.title"]}
           </button>
         </div>
-        {tab === "special" && data ? (
+        {tab === "saft" && data ? (
+          <MoloniSaftPanel
+            companyId={data.companyId}
+            ready={ready && data.enabled}
+            setLocked={setLocked}
+          />
+        ) : tab === "special" && data ? (
           <MoloniSpecialPanel
             initialId={target}
             companyId={data.companyId}

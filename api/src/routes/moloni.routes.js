@@ -18,6 +18,19 @@ import {
 } from "../services/moloniFiscal.service.js";
 import { fail, ok } from "../utils/apiResponse.js";
 import {
+  lastClosedMonth,
+  monthRange,
+  retrieveSaft,
+  SaftError,
+} from "../services/moloniSaft.service.js";
+import {
+  availableExport,
+  exportHistory,
+  finishExport,
+  recordDownload,
+  startExport,
+} from "../models/moloniSaft.model.js";
+import {
   creditOperation,
   listSpecial,
 } from "../services/moloniCredits.service.js";
@@ -98,6 +111,80 @@ const limitTests = rateLimit({
   limit: 5,
   keyGenerator: (req) => String(req.user.id),
   handler: (_req, res) => fail(res, 429, "moloni.limited"),
+});
+
+router.get("/saft", async (req, res) => {
+  const { companyId } = moloniConfig();
+  const page = Number(req.query.page ?? 1);
+  if (!Number.isInteger(page) || page < 1 || page > 100000)
+    return fail(res, 422, "moloni.invalid");
+  return ok(res, {
+    companyId,
+    lastMonth: lastClosedMonth(),
+    ...(await exportHistory(companyId, page)),
+  });
+});
+
+const limitSaft = rateLimit({
+  windowMs: 60000,
+  limit: 12,
+  keyGenerator: (req) => String(req.user.id),
+  handler: (_req, res) => fail(res, 429, "moloni.limited"),
+});
+
+router.use("/saft", limitSaft, async (_req, res, next) => {
+  const { companyId, keyStatus } = moloniConfig();
+  if (!companyId || keyStatus !== "configured")
+    return fail(res, 409, "moloni.notConfigured");
+  if (!(await connectionEnabled(companyId)))
+    return fail(res, 409, "moloni.paused");
+  res.locals.companyId = companyId;
+  next();
+});
+
+router.post("/saft", async (req, res) => {
+  const { companyId } = res.locals;
+  if (req.body?.companyId !== companyId)
+    return fail(res, 409, "moloni.mismatch");
+  if (Object.keys(req.body).length !== 2)
+    return fail(res, 422, "moloni.invalid");
+  const { month } = req.body;
+  let range;
+  try {
+    range = monthRange(month);
+  } catch {
+    return fail(res, 422, "moloni.saft.period");
+  }
+  const { id, error } = await startExport(companyId, month, req.user.id);
+  if (error) return fail(res, 409, error);
+  let result;
+  try {
+    result = await retrieveSaft(companyId, range, "generate");
+  } catch (e) {
+    const reason = e instanceof SaftError ? "moloni." + e.message : "moloni.unavailable";
+    await finishExport(id, null, reason);
+    return fail(res, 502, reason);
+  }
+  if (!(await finishExport(id, result, null))) return fail(res, 409, "moloni.timeout");
+  return ok(res, { id, month, invoices: result.invoices });
+});
+
+router.get("/saft/:id/download", async (req, res) => {
+  const { companyId } = res.locals;
+  const { id } = req.params;
+  if (!/^[1-9]\d{0,15}$/.test(id) || !Number.isSafeInteger(Number(id)))
+    return fail(res, 422, "moloni.invalid");
+  const row = await availableExport(companyId, id);
+  if (!row) return fail(res, 404, "moloni.saft.notFound");
+  let result;
+  try {
+    result = await retrieveSaft(companyId, monthRange(row.month), "download", row);
+  } catch (e) {
+    return fail(res, 502, e instanceof SaftError ? "moloni." + e.message : "moloni.unavailable");
+  }
+  await recordDownload(companyId, id);
+  return res.attachment("SAF-T_PT_" + row.month + ".xml")
+    .type("application/xml").set("X-Content-Type-Options", "nosniff").send(result.file);
 });
 
 router.post("/test", limitTests, async (req, res) => {
