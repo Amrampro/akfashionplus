@@ -76,7 +76,7 @@ export async function createStripeIntent(req, res) {
   );
 
   if (intent.status === "succeeded") {
-    await Payment.markStripePaymentSucceeded(intent.id);
+    await Payment.markStripePaymentSucceeded(intent.id, intent);
   }
 
   return created(
@@ -184,7 +184,7 @@ export async function getStripeCheckoutSession(req, res) {
   const session = await stripe.checkout.sessions.retrieve(
     req.params.sessionId,
     {
-      expand: ["payment_intent"],
+      expand: ["payment_intent.latest_charge"],
     },
   );
   const paymentIntent =
@@ -198,7 +198,7 @@ export async function getStripeCheckoutSession(req, res) {
   }
 
   if (paymentIntent?.status === "succeeded") {
-    await Payment.markStripePaymentSucceeded(paymentIntent.id);
+    await Payment.markStripePaymentSucceeded(paymentIntent.id, paymentIntent);
   }
 
   const payment = await Payment.findPaymentByCheckoutSession(session.id);
@@ -230,10 +230,10 @@ export async function syncStripeIntent(req, res) {
     return fail(res, 403, "You cannot access this payment");
   }
 
-  const intent = await stripe.paymentIntents.retrieve(paymentIntentId);
+  const intent = await stripe.paymentIntents.retrieve(paymentIntentId, { expand: ["latest_charge"] });
 
   if (intent.status === "succeeded") {
-    await Payment.markStripePaymentSucceeded(intent.id);
+    await Payment.markStripePaymentSucceeded(intent.id, intent);
   } else if (intent.status === "canceled") {
     await Payment.markStripePaymentFailed(
       intent.id,
@@ -352,7 +352,7 @@ export async function payOrderWithGiftCard(req, res) {
       `UPDATE orders
        SET payment_status = 'paid',
          status = 'confirmed',
-         paid_at = NOW(),
+         paid_at = COALESCE(paid_at, NOW()),
          paid_total_eur = total_eur
        WHERE id = ?`,
       [order.id],

@@ -6,6 +6,7 @@ import {
 import { stripe } from "../config/stripe.js";
 import { lockOrder, updateStatus } from "./order.model.js";
 import { queuePaidOrder } from "../services/moloniInvoices.service.js";
+import { issuanceOpen } from "../services/moloni.service.js";
 import {
   confirmReservations,
   transitionStock,
@@ -355,7 +356,7 @@ async function closeStripeAttempt(connection, payment) {
   if (sessionId) {
     const session = await stripe.checkout.sessions.retrieve(
       sessionId,
-      {},
+      { expand: ["payment_intent.latest_charge"] },
       options,
     );
     if (session.payment_status === "paid") {
@@ -364,7 +365,7 @@ async function closeStripeAttempt(connection, payment) {
           ? session.payment_intent
           : session.payment_intent?.id;
       if (!intentId) rejectPayment("Missing payment reference");
-      return intentId;
+      return { id: intentId, paidAt: stripeChargeTime(session.payment_intent) };
     }
     if (session.status === "open")
       await stripe.checkout.sessions.expire(sessionId, {}, options);
@@ -373,10 +374,10 @@ async function closeStripeAttempt(connection, payment) {
   } else {
     const intent = await stripe.paymentIntents.retrieve(
       payment.stripe_payment_intent_id,
-      {},
+      { expand: ["latest_charge"] },
       options,
     );
-    if (intent.status === "succeeded") return intent.id;
+    if (intent.status === "succeeded") return { id: intent.id, paidAt: stripeChargeTime(intent) };
     if (intent.status === "processing")
       rejectPayment("Stripe payment in progress");
     if (intent.status !== "canceled")
@@ -406,7 +407,7 @@ export async function cancelUnpaidOrder(
     const paidIntent = await closeStripeAttempt(connection, payment);
     if (paidIntent) {
       if (!reconcile) rejectPayment("Stripe payment completed");
-      return settleStripePayment(connection, order, payment, paidIntent);
+      return settleStripePayment(connection, order, payment, paidIntent.id, paidIntent.paidAt);
     }
   }
   await transitionStock(connection, order, "cancelled", actor);
@@ -479,20 +480,26 @@ async function settleStripePayment(
   order,
   payment,
   paymentIntentId,
+  chargedAt,
 ) {
   if (!payment || ["succeeded", "refunded"].includes(payment.status)) return;
   await connection.execute(
-    "UPDATE payments SET status = 'succeeded', stripe_payment_intent_id = ?, succeeded_at = NOW(), failure_message = NULL WHERE id = ?",
-    [paymentIntentId, payment.id],
+    "UPDATE payments SET status = 'succeeded', stripe_payment_intent_id = ?, succeeded_at = COALESCE(succeeded_at, FROM_UNIXTIME(?), NOW()), failure_message = NULL WHERE id = ?",
+    [paymentIntentId, chargedAt, payment.id],
   );
   if (!order || !awaitingPayment(order)) return;
   await completeOrderGiftCardReservations(order.id, connection);
   await confirmReservations(connection, order.id);
   await connection.execute(
     `UPDATE orders SET payment_status = 'paid', status = 'confirmed',
-       paid_at = COALESCE(paid_at, NOW()), paid_total_eur = total_eur WHERE id = ?`,
-    [order.id],
+       paid_at = COALESCE(paid_at, FROM_UNIXTIME(?), NOW()), paid_total_eur = total_eur WHERE id = ?`,
+    [chargedAt, order.id],
   );
+  // An unverified time must never turn a delayed December payment into a January invoice.
+  if (!chargedAt && process.env.MOLONI_INVOICE_MODE === "issue") {
+    if (issuanceOpen()) console.warn("Moloni: unverified Stripe charge time, invoice skipped", order.id);
+    return;
+  }
   await queuePaidOrder(connection, order.id);
 }
 
@@ -602,13 +609,32 @@ export async function recordStripeRefund(refund) {
   });
 }
 
-export async function markStripePaymentSucceeded(paymentIntentId) {
+export function stripeChargeTime(intent) {
+  const charge = intent?.latest_charge;
+  return intent?.status === "succeeded" && charge?.status === "succeeded" &&
+    charge.paid === true && charge.captured === true && charge.payment_intent === intent.id &&
+    Number.isSafeInteger(charge.created) && charge.created > 0 && charge.created * 1000 <= Date.now()
+    ? charge.created : null;
+}
+
+export async function markStripePaymentSucceeded(paymentIntentId, intent) {
+  let chargedAt = intent?.id === paymentIntentId ? stripeChargeTime(intent) : null;
+  // Webhooks normally contain only the charge ID. Resolve it outside the order lock.
+  if (!chargedAt && stripe && process.env.MOLONI_INVOICE_MODE === "issue" && issuanceOpen()) {
+    try {
+      const verified = await stripe.paymentIntents.retrieve(paymentIntentId,
+        { expand: ["latest_charge"] }, { timeout: 5000, maxNetworkRetries: 1 });
+      if (verified.id === paymentIntentId) chargedAt = stripeChargeTime(verified);
+    } catch {
+      // Payment is already confirmed. Only fiscal automation needs this extra evidence.
+    }
+  }
   await transaction(async (connection) => {
     const { order, payment } = await lockStripePayment(
       connection,
       paymentIntentId,
     );
-    await settleStripePayment(connection, order, payment, paymentIntentId);
+    await settleStripePayment(connection, order, payment, paymentIntentId, chargedAt);
     if (payment && !["succeeded", "refunded"].includes(payment.status))
       await applyStripeRefunds(
         connection,

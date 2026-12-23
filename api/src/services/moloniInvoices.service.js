@@ -1,6 +1,16 @@
 import { createHash } from "node:crypto";
-import { db, query } from "../config/database.js";
-import { moloniConfig, issuanceOpen, issueApproved } from "./moloni.service.js";
+import { query } from "../config/database.js";
+import {
+  moloniConfig,
+  issuanceOpen,
+  issueApproved,
+  firstIssueTime,
+} from "./moloni.service.js";
+import {
+  invoiceConfig,
+  invoicePolicy,
+  withInvoiceLock,
+} from "./moloniIssuance.service.js";
 import { recordActivity } from "./moloniAdmin.service.js";
 import {
   InvoiceProblem,
@@ -11,30 +21,39 @@ import {
   verifyReceipt,
 } from "./moloniReceipt.service.js";
 
-export function invoiceConfig() {
-  const mode = process.env.MOLONI_INVOICE_MODE;
-  const revision = Number(process.env.MOLONI_INVOICE_FISCAL_REVISION);
-  return {
-    mode: ["draft", "issue"].includes(mode) ? mode : "off",
-    issueApproved: issueApproved(moloniConfig().companyId, revision),
-    revision:
-      Number.isInteger(revision) && revision > 0 && revision <= 4294967295
-        ? revision
-        : 0,
-  };
-}
+export { invoiceConfig };
 
-// Transactional outbox: no network call on the checkout or Stripe webhook path.
+// Transactional outbox: no remote calls or historical scans on payment.
 export async function queuePaidOrder(connection, orderId) {
   const { companyId } = moloniConfig();
   const { mode, revision } = invoiceConfig();
   if (mode === "off" || !companyId) return;
+  let cutoff = 0;
+  if (mode === "issue") {
+    if (!issueApproved(companyId, revision)) return;
+    const [[policy]] = await connection.execute(
+      `SELECT selection,starts_at_ms,fiscal_revision FROM moloni_issuance_policies
+       WHERE company_id=? ORDER BY id DESC LIMIT 1`,
+      [companyId],
+    );
+    if (
+      !policy ||
+      policy.selection === "off" ||
+      policy.fiscal_revision !== revision ||
+      !Number.isSafeInteger(policy.starts_at_ms) ||
+      policy.starts_at_ms < firstIssueTime ||
+      policy.starts_at_ms > Date.now()
+    )
+      return;
+    cutoff = policy.starts_at_ms;
+  }
   await connection.execute(
     `INSERT INTO moloni_order_invoices (order_id,company_id,reference,mode,fiscal_revision,next_attempt_at)
      SELECT id,?,CONCAT('AK-',order_number),?,?,NOW() FROM orders
      WHERE id=? AND payment_status='paid' AND status NOT IN ('cancelled','pending_payment')
+       AND UNIX_TIMESTAMP(paid_at)*1000 BETWEEN ? AND ?
      ON DUPLICATE KEY UPDATE order_id=moloni_order_invoices.order_id`,
-    [companyId, mode, revision, orderId],
+    [companyId, mode, revision, orderId, cutoff, Date.now()],
   );
 }
 
@@ -51,7 +70,7 @@ async function readyToSend(c, job, hash) {
     !state?.enabled ||
     config.companyId !== job.company_id ||
     config.keyStatus !== "configured" ||
-    invoiceConfig().mode !== job.mode
+    (await invoicePolicy(job.company_id, c)).mode !== job.mode
   )
     throw new InvoiceProblem("paused");
   if (fingerprint(await receiptPlan(c, job)) !== hash)
@@ -168,32 +187,24 @@ export async function processDueInvoices() {
   if (mode === "off" || !companyId || keyStatus !== "configured") return;
   // Leave pending and retried jobs intact instead of consuming their attempts.
   if (mode === "issue" && !issuanceOpen()) return;
-  const c = await db.getConnection();
-  const lock = "ak:moloni:invoices:" + companyId;
-  let locked = false;
-  try {
-    const [[row]] = await c.execute("SELECT GET_LOCK(?,0) AS acquired", [lock]);
-    locked = row.acquired === 1;
-    if (!locked) return;
+  await withInvoiceLock(companyId, async (c) => {
+    const current = await invoicePolicy(companyId, c);
+    if (current.mode !== mode) return;
+    const cutoff = mode === "issue" ? current.policy.startsAt : 0;
     for (let i = 0; i < 10; i++) {
       const [[job]] = await c.execute(
         `SELECT j.* FROM moloni_order_invoices j JOIN moloni_connections m ON m.company_id=j.company_id
+         JOIN orders o ON o.id=j.order_id
          WHERE j.company_id=? AND m.enabled=1 AND j.mode=? AND j.next_attempt_at<=NOW()
+           AND UNIX_TIMESTAMP(o.paid_at)*1000 BETWEEN ? AND ?
            AND j.phase IN ('pending','creating','finalizing')
          ORDER BY j.next_attempt_at,j.order_id LIMIT 1`,
-        [companyId, mode],
+        [companyId, mode, cutoff, Date.now()],
       );
       if (!job) break;
-      await attempt(c, job);
+      await attempt(c, { ...job, cutoff });
     }
-  } finally {
-    try {
-      if (locked) await c.execute("SELECT RELEASE_LOCK(?)", [lock]);
-      c.release();
-    } catch {
-      c.destroy();
-    }
-  }
+  });
 }
 
 export async function issuedInvoice(orderId, userId) {
@@ -217,19 +228,28 @@ export async function invoiceQueue(companyId) {
     ORDER BY (j.last_error IS NOT NULL) DESC, j.updated_at DESC, j.order_id DESC LIMIT 50`,
     { companyId },
   );
-  return { companyId, ...invoiceConfig(), items };
+  return { companyId, ...(await invoicePolicy(companyId)), items };
 }
 
 export async function retryInvoice(companyId, orderId) {
-  const { mode, revision } = invoiceConfig();
+  const { mode, revision, policy } = await invoicePolicy(companyId);
   if (mode === "off" || !revision) return false;
   // A retry never resets an uncertain creation or promotes a draft to production.
   const result = await query(
     `UPDATE moloni_order_invoices SET next_attempt_at=NOW(),last_error=NULL,attempts=0,
     fiscal_revision=IF(phase='pending',:revision,fiscal_revision)
     WHERE company_id=:companyId AND order_id=:orderId AND mode=:mode AND next_attempt_at IS NULL
-      AND last_error IS NOT NULL AND phase IN ('pending','creating','finalizing')`,
-    { companyId, orderId, mode, revision },
+      AND last_error IS NOT NULL AND phase IN ('pending','creating','finalizing')
+      AND EXISTS (SELECT 1 FROM orders WHERE id=:orderId
+        AND UNIX_TIMESTAMP(paid_at)*1000 BETWEEN :cutoff AND :now)`,
+    {
+      companyId,
+      orderId,
+      mode,
+      revision,
+      cutoff: mode === "issue" ? policy.startsAt : 0,
+      now: Date.now(),
+    },
   );
   return result.affectedRows === 1;
 }

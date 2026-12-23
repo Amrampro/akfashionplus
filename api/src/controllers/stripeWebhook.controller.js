@@ -24,7 +24,7 @@ export async function handleStripeWebhook(req, res) {
   if (!inserted) return ok(res, { ignored: true }, "Webhook already received");
 
   if (event.type === "payment_intent.succeeded") {
-    await Webhook.markStripePaymentSucceeded(event.data.object.id);
+    await Webhook.markStripePaymentSucceeded(event.data.object.id, event.data.object);
   } else if (
     [
       "refund.created",

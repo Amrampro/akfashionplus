@@ -169,8 +169,8 @@ test("opening stock integration", { skip: !port }, async (t) => {
       await pool.query(
         "INSERT INTO schema_migrations VALUES ('commercial_014')",
       );
-      assert.match(migration(), /Backup:.*\s+Applied: commercial_015\s+Applied: commercial_016\s+Applied: commercial_017\s+Applied: commercial_018/);
-      assert.match(migration(), /Already applied: commercial_018/);
+      assert.match(migration(), /Backup:.*\s+Applied: commercial_015\s+Applied: commercial_016\s+Applied: commercial_017\s+Applied: commercial_018\s+Applied: commercial_019/);
+      assert.match(migration(), /Already applied: commercial_019/);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_saft_deliveries"))[0], []);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_saft_exports"))[0], []);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_product_queue"))[0], []);

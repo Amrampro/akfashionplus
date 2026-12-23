@@ -49,15 +49,18 @@ export function moloniConfig() {
 // Midnight in Lisbon on 1 January 2027 is 00:00 UTC, regardless of the host TZ.
 // The earlier date registered for AKF2027 is not permission to issue documents.
 export const firstIssueDate = "2027-01-01";
-const firstIssueTime = Date.parse(firstIssueDate + "T00:00:00Z");
+export const firstIssueTime = Date.parse(firstIssueDate + "T00:00:00Z");
 
 export function issuanceOpen() {
   return Date.now() >= firstIssueTime;
 }
 
 export function issueApproved(companyId, revision) {
+  return issuanceOpen() && approvalMatches(companyId, revision);
+}
+
+export function approvalMatches(companyId, revision) {
   return (
-    issuanceOpen() &&
     !!companyId &&
     revision > 0 &&
     process.env.MOLONI_ISSUE_APPROVAL === companyId + ":" + revision

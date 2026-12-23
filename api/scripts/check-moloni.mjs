@@ -15,7 +15,7 @@ import {
   fiscalSettings,
   reconcile,
 } from "../src/services/moloniFiscal.service.js";
-import { invoiceConfig } from "../src/services/moloniInvoices.service.js";
+import { invoiceConfig, invoicePolicy } from "../src/services/moloniIssuance.service.js";
 import { previewAutomaticProduct } from "../src/services/moloniEntities.service.js";
 import {
   isPortugueseConsumer,
@@ -417,12 +417,10 @@ async function checkEntities(companyId) {
 
 async function inspect() {
   const { companyId, keyStatus } = moloniConfig();
-  const { mode, revision, issueApproved } = invoiceConfig();
+  const { mode, revision } = invoiceConfig();
   const env = process.env;
   console.log("Moloni ON | mode : " + mode + " | controle en lecture seule");
   console.log("[INFO] Emission au plus tot le " + firstIssueDate + " a 00:00 (Lisbonne)");
-  if (!issuanceOpen())
-    check(!issueApproved && mode !== "issue", "Emission verrouillee avant la date de lancement");
   const validCompany = check(companyId, "Identifiant entreprise");
   const key = check(keyStatus === "configured", "Format de la cle serveur");
   check(
@@ -436,17 +434,22 @@ async function inspect() {
       name + (env[name] === "true" ? " : actif" : " : inactif"),
     );
   }
-  if (mode === "issue")
-    check(
-      issueApproved,
-      "Autorisation pour cette entreprise et cette version fiscale",
-    );
   if (!validCompany || !key) return;
   if (!check(env.DB_NAME && env.DB_USER, "Base de donnees explicite")) return;
   const [markers] = await db.execute(
-    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015','commercial_016','commercial_017','commercial_018')",
+    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015','commercial_016','commercial_017','commercial_018','commercial_019')",
   );
-  if (!check(markers.length === 5, "Migrations commercial_014 a commercial_018")) return;
+  if (!check(markers.length === 6, "Migrations commercial_014 a commercial_019")) return;
+  const { policy, issueApproved } = await invoicePolicy(companyId);
+  if (mode === "issue")
+    check(policy.serverReady, "Autorisation pour cette entreprise et cette version fiscale");
+  if (!issuanceOpen())
+    check(!issueApproved, "Emission verrouillee avant la date de lancement");
+  check(policy.status !== "blocked", "Etat de l'emission : " + policy.status);
+  if (policy.startsAt)
+    console.log("[INFO] Paiements a partir du " + new Intl.DateTimeFormat("fr-FR", {
+      timeZone: "Europe/Lisbon", dateStyle: "short", timeStyle: "medium",
+    }).format(policy.startsAt) + " (Lisbonne) uniquement");
   const [roles] = await db.execute(
     "SELECT role FROM commercial_role_permissions WHERE permission='moloni.manage'",
   );

@@ -6204,6 +6204,36 @@ textarea:focus {
   font-variant-numeric: tabular-nums;
 }
 .ak-register-mode { margin-left: auto; text-align: right; }
+.ak-issuance, .ak-issuance form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  min-width: 0;
+  padding: 14px 0;
+  border-block: 1px solid var(--ak-line);
+}
+.ak-issuance form {
+  flex: 1 1 100%;
+  padding: 12px;
+  background: #fffaee;
+  border: 0;
+  border-left: 3px solid #d5a322;
+}
+.ak-issuance form p { flex: 1 1 280px; margin: 0; font-size: 14px; }
+.ak-issuance-info, .ak-issuance label {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ak-issuance input { max-width: 100%; padding: 8px; border: 1px solid #dfd5c3; border-radius: 6px; }
+.moloni-page .ak-issuance .finance-switch button {
+  display: inline-flex; gap: 6px; align-items: center; justify-content: center;
+  white-space: normal; max-width: 100%;
+}
+.moloni-page .ak-issuance .finance-switch .ak-issuance-save { background: #071846; color: white; }
 .ak-counts {
   display: grid;
   grid-template-columns: repeat(6,minmax(0,1fr));

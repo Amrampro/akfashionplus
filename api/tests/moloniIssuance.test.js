@@ -1,8 +1,17 @@
 import test from "node:test";
+import { once } from "node:events";
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import express from "express";
+import mysql from "mysql2/promise";
+import router from "../src/routes/moloni.routes.js";
+import { signToken } from "../src/utils/jwt.js";
+import { stripeChargeTime } from "../src/models/payment.model.js";
+import { invoicePolicy, lisbonMidnight } from "../src/services/moloniIssuance.service.js";
 import assert from "node:assert/strict";
 import { db } from "../src/config/database.js";
 import { issueApproved, moloniRequest } from "../src/services/moloni.service.js";
-import { processDueInvoices } from "../src/services/moloniInvoices.service.js";
+import { processDueInvoices, queuePaidOrder, retryInvoice } from "../src/services/moloniInvoices.service.js";
 import {
   isPortugueseConsumer,
   receiptPlan,
@@ -171,3 +180,211 @@ test("the generic customer cannot replace a missing billing link and must be ano
     { vat: undefined }, { country: null }, { country: { iso3166_1: "AO" } },
   ]) assert.equal(isPortugueseConsumer({ ...consumer, ...change }), false);
 });
+
+test("scheduled dates use Lisbon midnight, including summer time", () => {
+  assert.equal(lisbonMidnight("2027-01-01"), midnight);
+  assert.equal(
+    lisbonMidnight("2027-07-01"),
+    Date.parse("2027-06-30T23:00:00Z"),
+  );
+  for (const date of ["2026-12-31", "2027-02-29", "2027-01-01T00:00Z", null])
+    assert.equal(lisbonMidnight(date), null);
+});
+
+test("December Stripe charges arriving in January cannot produce a receipt", async (t) => {
+  setup(t, midnight + 86400000);
+  const charge = {
+    paid: true,
+    captured: true,
+    status: "succeeded",
+    payment_intent: "pi_test",
+    created: midnight / 1000 - 1,
+  };
+  const intent = { id: "pi_test", status: "succeeded", latest_charge: charge };
+  assert.equal(stripeChargeTime(intent), charge.created);
+  for (const latest_charge of [
+    "ch_test",
+    { ...charge, captured: false },
+    { ...charge, payment_intent: "other" },
+    { ...charge, created: undefined },
+  ])
+    assert.equal(stripeChargeTime({ ...intent, latest_charge }), null);
+  await assert.rejects(
+    preparePT({
+      mode: "issue",
+      order: { paidAt: stripeChargeTime(intent) * 1000 },
+    }),
+    /payment/,
+  );
+});
+
+const port = Number(process.env.AKF_TEST_DB_PORT);
+test(
+  "admin schedule and transactional outbox across Lisbon midnight",
+  { skip: !port },
+  async (t) => {
+    const localFetch = globalThis.fetch;
+    const network = setup(t, midnight - 1000);
+    const database = "akf_issuance_test_" + randomBytes(8).toString("hex");
+    const cfg = {
+      host: "127.0.0.1",
+      port,
+      user: "root",
+      password: process.env.AKF_TEST_DB_PASSWORD,
+    };
+    const root = await mysql.createConnection(cfg);
+    await root.query("CREATE DATABASE " + database);
+    const pool = mysql.createPool({
+      ...cfg,
+      database,
+      multipleStatements: true,
+      namedPlaceholders: true,
+    });
+    t.after(async () => {
+      await pool.end();
+      await root.query("DROP DATABASE " + database);
+      await root.end();
+    });
+    t.mock.method(db, "getConnection", () => pool.getConnection());
+    t.mock.method(db, "execute", (...args) => pool.execute(...args));
+    const migration = await readFile(
+      new URL("../migrations/commercial_019.sql", import.meta.url),
+      "utf8",
+    );
+    const schema = await readFile(
+      new URL("../migrations/gestion-commerciale.sql", import.meta.url),
+      "utf8",
+    );
+    const invoices = schema.match(
+      /CREATE TABLE IF NOT EXISTS moloni_order_invoices[^;]+;/,
+    )[0];
+    await pool.query(`
+    CREATE TABLE users (id BIGINT UNSIGNED PRIMARY KEY,role TEXT,status TEXT,branch_id INT,preferred_language TEXT);
+    INSERT INTO users VALUES (1,'admin','active',NULL,'pt'),(2,'customer','active',NULL,'pt');
+    CREATE TABLE commercial_role_permissions (role TEXT, permission TEXT);
+    INSERT INTO commercial_role_permissions VALUES ('admin','moloni.manage');
+    CREATE TABLE moloni_connections (company_id INT PRIMARY KEY,enabled INT);
+    INSERT INTO moloni_connections VALUES (57,1);
+    CREATE TABLE moloni_fiscal_settings (company_id INT,revision INT,catalog TEXT,draft TEXT,saved_at DATETIME,synced_at DATETIME);
+    INSERT INTO moloni_fiscal_settings VALUES (57,3,'{"zone":"PT","series":{"FR":[{"id":7,"name":"AKF2027","active":true}]}}','{"series.FR":"7"}',NOW(),NOW());
+    CREATE TABLE orders (id BIGINT UNSIGNED PRIMARY KEY,order_number TEXT,status TEXT,payment_status TEXT,paid_at DATETIME);
+    INSERT INTO orders VALUES (1,'before','confirmed','paid',FROM_UNIXTIME(${midnight / 1000 - 1})),
+       (2,'on-time','confirmed','paid',FROM_UNIXTIME(${midnight / 1000})),
+       (3,'unknown','confirmed','paid',NULL),
+       (4,'later','confirmed','paid',FROM_UNIXTIME(${midnight / 1000 + 60}));
+    CREATE TABLE schema_migrations (version VARCHAR(50) PRIMARY KEY);
+    ${invoices}
+    ${migration}
+    ${migration}
+  `);
+    const app = express();
+    app.use(express.json(), router);
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    const base = {
+      companyId: 57,
+      revision: 3,
+      selection: "scheduled",
+      date: "2027-01-01",
+      version: 0,
+      series: "AKF2027",
+      confirmed: true,
+    };
+    const post = async (patch = {}, id = 1) =>
+      localFetch("http://127.0.0.1:" + server.address().port + "/issuance", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(id ? { Authorization: "Bearer " + signToken({ id }) } : {}),
+        },
+        body: JSON.stringify({ ...base, ...patch }),
+      });
+    const queued = async () =>
+      (
+        await pool.query(
+          "SELECT order_id FROM moloni_order_invoices ORDER BY order_id",
+        )
+      )[0].map((r) => r.order_id);
+    await t.test(
+      "no automatic activation on upgrade; only confirmed admin decisions for the approved series",
+      async () => {
+        assert.equal((await invoicePolicy(57)).policy.status, "off");
+        assert.equal((await post({}, 0)).status, 401);
+        assert.equal((await post({}, 2)).status, 403);
+        for (const patch of [
+          { companyId: 58 },
+          { confirmed: false },
+          { date: "2026-12-31" },
+          { selection: "issue", date: null },
+        ])
+          assert.equal((await post(patch)).status, 422);
+        for (const patch of [{ series: "other" }, { revision: 4 }])
+          assert.equal((await post(patch)).status, 409);
+        process.env.MOLONI_INVOICE_MODE = "off";
+        assert.equal((await post()).status, 409);
+        process.env.MOLONI_INVOICE_MODE = "issue";
+        const saved = (await (await post()).json()).data;
+        assert.equal(saved.policy.status, "scheduled");
+        assert.equal(saved.policy.startsAt, midnight);
+        assert.equal(saved.mode, "off");
+        assert.equal((await post()).status, 409);
+        await queuePaidOrder(pool, 1);
+        assert.deepEqual(await queued(), []);
+      },
+    );
+    await t.test(
+      "automatic start, no backfill, missing dates excluded, duplicate callbacks deduplicated",
+      async () => {
+        t.mock.timers.tick(1000);
+        assert.equal((await invoicePolicy(57)).mode, "issue");
+        assert.deepEqual(await queued(), []);
+        for (const id of [1, 2, 2, 3, 4]) await queuePaidOrder(pool, id);
+        assert.deepEqual(await queued(), [2]);
+        await pool.query(`UPDATE moloni_order_invoices SET next_attempt_at=NULL,last_error='paused';
+      INSERT INTO moloni_order_invoices (order_id,company_id,reference,mode,fiscal_revision,last_error)
+      VALUES (1,57,'old','issue',3,'paused')`);
+        assert.equal(await retryInvoice(57, 1), false);
+        await pool.query(
+          "UPDATE moloni_order_invoices SET next_attempt_at=NOW() WHERE order_id=1",
+        );
+        await processDueInvoices();
+        assert.equal(
+          (
+            await pool.query(
+              "SELECT attempts FROM moloni_order_invoices WHERE order_id=1",
+            )
+          )[0][0].attempts,
+          0,
+        );
+        assert.equal(await retryInvoice(57, 2), true);
+      },
+    );
+    await t.test(
+      "revision drift and server lock block issuance; stopping and restarting never catch up",
+      async () => {
+        await pool.query("UPDATE moloni_fiscal_settings SET revision=4");
+        assert.equal((await invoicePolicy(57)).policy.status, "blocked");
+        await pool.query("UPDATE moloni_fiscal_settings SET revision=3");
+        process.env.MOLONI_ISSUE_APPROVAL = "";
+        assert.equal((await invoicePolicy(57)).mode, "off");
+        process.env.MOLONI_ISSUE_APPROVAL = "57:3";
+        const stop = await post({ selection: "off", version: 1, date: null });
+        assert.equal((await stop.json()).data.mode, "off");
+        t.mock.timers.tick(61000);
+        await queuePaidOrder(pool, 4);
+        assert.equal((await post({ version: 2 })).status, 422);
+        const resume = await post({
+          selection: "issue",
+          version: 2,
+          date: null,
+        });
+        assert.equal((await resume.json()).data.mode, "issue");
+        await queuePaidOrder(pool, 4);
+        assert.deepEqual(await queued(), [1, 2]);
+        assert.equal(await retryInvoice(57, 2), false);
+        assert.equal(network.mock.callCount(), 0);
+      },
+    );
+  },
+);

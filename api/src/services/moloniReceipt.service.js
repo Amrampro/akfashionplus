@@ -1,6 +1,7 @@
 import {
   checkCompany,
   firstIssueDate,
+  firstIssueTime,
   issueApproved,
   moloniRequest,
 } from "./moloni.service.js";
@@ -88,6 +89,11 @@ export async function receiptPlan(connection, job) {
       cents(order.paid_total_eur) === cents(order.total_eur),
     "payment",
   );
+  if (job.mode === "issue")
+    requireValue(
+      order.paidAt >= Math.max(firstIssueTime, job.cutoff ?? 0) && order.paidAt <= Date.now(),
+      "payment",
+    );
   requireValue(!order.discount_total_eur, "specialCase");
   // A missing pickup location must not turn a foreign order into a PT sale.
   const domestic =

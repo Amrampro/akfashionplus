@@ -40,10 +40,10 @@ import {
   purchaseOperation,
 } from "../services/moloniPurchases.service.js";
 import {
-  invoiceConfig,
   invoiceQueue,
   retryInvoice,
 } from "../services/moloniInvoices.service.js";
+import { invoicePolicy, setInvoicePolicy } from "../services/moloniIssuance.service.js";
 import {
   administerDocument,
   downloadInvoice,
@@ -532,7 +532,13 @@ router.get("/documents", async (req, res) => {
   );
   if (!overview) return fail(res, 422, "moloni.invalid");
   if (overview.denied) return fail(res, 403, "moloni.denied");
-  return ok(res, { ...overview, ...invoiceConfig() });
+  return ok(res, { ...overview, ...await invoicePolicy(moloniConfig().companyId) });
+});
+router.post("/issuance", limitEntities, async (req, res) => {
+  const result = await setInvoicePolicy(req.body, req.user.id);
+  if (result.error)
+    return fail(res, result.error === "invalid" ? 422 : 409, "moloni." + result.error);
+  return ok(res, result);
 });
 router.post("/documents/:kind/:id/check", limitEntities, administerDocument);
 router.get(

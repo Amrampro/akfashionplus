@@ -1,8 +1,11 @@
-import { useContext, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
+  CalendarClock,
+  Power,
+  Pause,
   CircleCheck,
   Download,
   FileText,
@@ -35,8 +38,19 @@ type Entry = {
   actorId?: number;
   action?: string;
 };
+type Selection = "off" | "scheduled" | "issue";
 type Overview = {
-  issueApproved: boolean;
+  policy: {
+    version: number;
+    status: Selection | "blocked";
+    selection: Selection;
+    startsAt: number | null;
+    firstDate: string;
+    series: string | null;
+    serverReady: boolean;
+    canEnable: boolean;
+    canStartNow: boolean;
+  };
   companyId: number | null;
   purchases: boolean;
   mode: string;
@@ -80,12 +94,33 @@ export default function MoloniInvoicesPanel({
   const [busy, setBusy] = useState("");
   const [failure, setFailure] = useState("");
   const [notice, setNotice] = useState("");
+  const [choice, setChoice] = useState<Selection | null>(null);
+  const [date, setDate] = useState("");
   const { data, error } = useAdminData<Overview>(
     "/moloni/documents?" + new URLSearchParams(filters),
     version,
   );
   const history = filters.view === "history";
   const locale = language === "pt" ? "pt-PT" : language;
+  const policy = data?.policy;
+  const fiscal = (key: string) => t["moloni.issuance." + key];
+  const start = policy?.startsAt;
+  useEffect(() => {
+    if (!start || policy?.status !== "scheduled" || choice) return;
+    const timer = window.setTimeout(
+      () => setVersion((v) => v + 1),
+      Math.max(10000, Math.min(86400000, start - Date.now() + 1000)),
+    );
+    return () => window.clearTimeout(timer);
+  }, [start, policy?.status, choice, version]);
+  const launch =
+    start &&
+    new Intl.DateTimeFormat(locale, {
+      timeZone: "Europe/Lisbon",
+      dateStyle: "medium",
+      timeStyle: "short",
+      hourCycle: "h23",
+    }).format(start);
   const dates = new Intl.DateTimeFormat(locale, {
     dateStyle: "medium",
     timeStyle: "short",
@@ -108,10 +143,44 @@ export default function MoloniInvoicesPanel({
     : ["all", "issued", "draft", "pending", "blocked", "void"];
 
   function change(patch: Partial<typeof initial>) {
+    setChoice(null);
     setFailure("");
     setNotice("");
     setFilters((prev) => ({ ...prev, page: "1", ...patch }));
     if (patch.search !== undefined) setTerm(patch.search);
+  }
+  async function saveMode() {
+    if (
+      !data ||
+      !policy ||
+      !choice ||
+      busy ||
+      !companyId ||
+      companyId !== data.companyId
+    )
+      return;
+    setBusy("issuance");
+    setLocked(true);
+    setFailure("");
+    setNotice("");
+    try {
+      await post("/moloni/issuance", {
+        companyId,
+        selection: choice,
+        confirmed: true,
+        revision: data.revision,
+        version: policy.version,
+        series: policy.series,
+        date: choice === "scheduled" ? date : null,
+      });
+    } catch (e) {
+      setFailure(e instanceof Error ? e.message : "moloni.unavailable");
+    } finally {
+      setChoice(null);
+      setBusy("");
+      setLocked(false);
+      setVersion((v) => v + 1);
+    }
   }
   async function run(row: Entry, action: "pdf" | "check" | "retry") {
     if (disabled) return;
@@ -175,7 +244,11 @@ export default function MoloniInvoicesPanel({
         </div>
         {data && (
           <div className="ak-register-mode">
-            <strong>{t["moloni.invoice.mode." + data.mode]}</strong>
+            <strong>
+              {data.mode === "draft"
+                ? t["moloni.invoice.mode.draft"]
+                : fiscal("title") + " : " + fiscal(data.policy.status)}
+            </strong>
             <small>
               {t["moloni.invoice.revision"]}{" "}
               {data.revision || t["moloni.fiscal.unset"]}
@@ -188,6 +261,7 @@ export default function MoloniInvoicesPanel({
           title={t["inventory.refresh"]}
           aria-label={t["inventory.refresh"]}
           onClick={() => {
+            setChoice(null);
             setFailure("");
             setNotice("");
             setVersion((v) => v + 1);
@@ -201,9 +275,107 @@ export default function MoloniInvoicesPanel({
           {t[companyId ? "moloni.paused" : "moloni.notConfigured"]}
         </div>
       )}
-      {data?.mode === "issue" && !data.issueApproved && (
-        <div className="moloni-message" role="alert">
-          {t["moloni.invoice.approval"]}
+      {policy && companyId && companyId === data?.companyId && (
+        <div className="ak-issuance">
+          <div
+            className="finance-switch"
+            role="group"
+            aria-label={fiscal("title")}
+          >
+            {(["off", "scheduled", "issue"] as const).map((mode) => {
+              const Icon =
+                mode === "off"
+                  ? Pause
+                  : mode === "scheduled"
+                    ? CalendarClock
+                    : Power;
+              return (
+                <button
+                  type="button"
+                  key={mode}
+                  aria-pressed={(choice ?? policy.status) === mode}
+                  disabled={
+                    !!busy ||
+                    (mode !== "off" && (!ready || !policy.canEnable)) ||
+                    (mode === "issue" && !policy.canStartNow)
+                  }
+                  onClick={() => {
+                    setFailure("");
+                    setChoice(
+                      mode === policy.status && mode !== "scheduled"
+                        ? null
+                        : mode,
+                    );
+                    setDate(
+                      start
+                        ? new Intl.DateTimeFormat("sv-SE", {
+                            timeZone: "Europe/Lisbon",
+                          }).format(start)
+                        : policy.firstDate,
+                    );
+                  }}
+                >
+                  <Icon size={16} aria-hidden />
+                  {fiscal(mode)}
+                </button>
+              );
+            })}
+          </div>
+          <div className="ak-issuance-info" role="status">
+            <strong>FR · {policy.series || t["moloni.fiscal.unset"]}</strong>
+            {launch && (
+              <span>
+                {fiscal("from")} {launch} ({fiscal("lisbon")})
+              </span>
+            )}
+            {!policy.canEnable && (
+              <span>
+                {policy.serverReady
+                  ? fiscal("review")
+                  : t["moloni.invoice.approval"]}
+              </span>
+            )}
+          </div>
+          {choice && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void saveMode();
+              }}
+            >
+              {choice === "scheduled" && (
+                <label>
+                  {fiscal("date")}
+                  <input
+                    type="date"
+                    min={policy.firstDate}
+                    required
+                    value={date}
+                    disabled={!!busy}
+                    onChange={(e) => setDate(e.target.value)}
+                  />
+                </label>
+              )}
+              <p>{fiscal("confirm." + choice)}</p>
+              <div className="finance-switch">
+                <button
+                  type="button"
+                  disabled={!!busy}
+                  onClick={() => setChoice(null)}
+                >
+                  {fiscal("cancel")}
+                </button>
+                <button
+                  type="submit"
+                  className="ak-issuance-save"
+                  disabled={!!busy}
+                >
+                  <CircleCheck size={16} aria-hidden />
+                  {fiscal("save." + choice)}
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       )}
       {(error || failure) && (
