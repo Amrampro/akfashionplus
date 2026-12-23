@@ -160,7 +160,9 @@ test("automatic Moloni product sync", { skip: !port }, async (t) => {
       return reply(remote.has(v.value) ? [remote.get(v.value)] : []);
     }
     if (op === "productCreate" || op === "productUpdate") {
-      const { reference } = v.data;
+      const reference = v.data.reference ?? [...remote.values()].find(
+        (r) => r.productId === v.data.productId,
+      )?.reference;
       writes.push(op);
       const productId = v.data.productId ?? 100 + remote.size;
       remote.set(reference, {
@@ -168,10 +170,10 @@ test("automatic Moloni product sync", { skip: !port }, async (t) => {
         ...v.data,
         productId,
         visible: 1,
-        taxes: (v.data.taxes ?? []).map(({ taxId, value }) => ({
-          tax: { taxId },
+        taxes: v.data.taxes?.map(({ taxId, value }) => ({
+          tax: { taxId, value },
           value,
-        })),
+        })) ?? remote.get(reference)?.taxes ?? [],
       });
       if (lostResponse) throw Error("offline after commit");
       return reply({ productId, reference });
@@ -221,7 +223,7 @@ test("automatic Moloni product sync", { skip: !port }, async (t) => {
         [r.price, r.name, r.measurementUnitId, r.productCategoryId, r.hasStock],
         [200, "Camisa · Unique", 32, 22, false],
       );
-      assert.deepEqual(r.taxes, [{ tax: { taxId: 10 }, value: 23 }]);
+      assert.deepEqual(r.taxes, [{ tax: { taxId: 10, value: 23 }, value: 23 }]);
       assert.deepEqual(await queue(), []);
     },
   );
@@ -418,4 +420,27 @@ test("automatic Moloni product sync", { skip: !port }, async (t) => {
       assert.deepEqual(unexpected, []);
     },
   );
+  await t.test("five-decimal HT and optional tax association do not mask a one-cent change", async () => {
+    const r = remote.get(key);
+    r.taxes[0].value = null;
+    for (const [price, net] of [[15, 12.19512], [40, 32.52033]]) {
+      r.price = net;
+      r.priceWithTaxes = price;
+      await change(1, { sale_price_eur: price });
+      assert.equal((await processDueProduct()).data.action, "unchanged");
+    }
+    await change(1, { sale_price_eur: 40.01 });
+    r.taxes[0].tax.value = 6;
+    assert.equal((await previewAutomaticProduct(7, 1)).result, "sync.conflict");
+    r.taxes[0].tax.value = 23;
+    r.priceWithTaxes = 38;
+    assert.equal((await previewAutomaticProduct(7, 1)).result, "sync.conflict");
+    r.priceWithTaxes = 40;
+    r.taxes[0].value = 0;
+    assert.equal((await processDueProduct()).data.action, "update");
+    const sent = JSON.parse(network.mock.calls.at(-1).arguments[1].body).variables.data;
+    assert.deepEqual(Object.keys(sent).sort(), ["name", "price", "productId", "summary"]);
+    assert.equal(Math.round(sent.price * 123), 4001);
+    assert.deepEqual(unexpected, []);
+  });
 });

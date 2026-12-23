@@ -472,8 +472,9 @@ async function inspect() {
   for (const arg of process.argv.filter(a => a.startsWith("--product="))) {
     const id = Number(arg.slice("--product=".length));
     if (!check(Number.isSafeInteger(id) && id > 0, "Identifiant de variante")) return;
-    const { data, result } = await previewAutomaticProduct(companyId, id);
+    const { data, result, taxCheck } = await previewAutomaticProduct(companyId, id);
     console.log(data ? "[OK]" : "[REVUE]", "Simulation AK-V-" + id, data?.action ?? result);
+    if (taxCheck) console.log("[REVUE] Comparaison TVA", JSON.stringify(taxCheck));
   }
   const [jobs] = await db.execute(
     `SELECT mode,COUNT(*) n FROM moloni_order_invoices

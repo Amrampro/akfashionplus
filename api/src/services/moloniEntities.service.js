@@ -231,7 +231,7 @@ const specs = {
     entity: "product",
     key: "reference",
     fields:
-      "productId reference visible type hasStock name summary price productCategoryId measurementUnitId exemptionReason taxes {tax {taxId} value}",
+      "productId reference visible type hasStock name summary price priceWithTaxes productCategoryId measurementUnitId exemptionReason taxes {tax {taxId value} value}",
   },
 };
 
@@ -262,15 +262,28 @@ async function lookup(spec, companyId, field, value, signal) {
   return { data: result.data[0] ?? null };
 }
 
+// Moloni's product tax association value is optional. Verify the actual tax
+// and, when available, the provider's gross price at the current net price.
+function matchesVat(existing, expected) {
+  const [line] = existing.taxes ?? [];
+  if (existing.taxes?.length !== 1 || line?.tax?.taxId !== expected.taxId ||
+      line.tax.value !== expected.value) return false;
+  if (existing.priceWithTaxes != null) {
+    if (!Number.isFinite(existing.price) || !Number.isFinite(existing.priceWithTaxes))
+      return false;
+    const gross = existing.price * (1 + expected.value / 100);
+    if (Math.abs(existing.priceWithTaxes - gross) > 0.00501) return false;
+  }
+  return line.value == null || line.value === expected.value ||
+    (line.value === 0 && existing.priceWithTaxes > existing.price && existing.price > 0);
+}
+
 function equivalent(existing, data) {
   return Object.entries(data).every(([k, v]) => {
     if (k === "languageId") return true; // Keep the customer's current Moloni display language.
-    if (k === "taxes")
-      return (
-        existing.taxes?.length === 1 &&
-        existing.taxes[0]?.tax?.taxId === v[0].taxId &&
-        existing.taxes[0].value === v[0].value
-      );
+    if (k === "taxes") return matchesVat(existing, v[0]);
+    // Product prices can come back with five decimal places instead of six.
+    if (k === "price") return existing.price === v || existing.price === Math.round(v * 1e5) / 1e5;
     return existing[k] === v;
   });
 }
@@ -320,9 +333,15 @@ async function synchronize(connection, companyId, actor, input, write, signal, j
     return conflict();
   const same = remote && equivalent(remote, data);
   if (job && remote && (data.taxes
-    ? !equivalent(remote, { taxes: data.taxes })
+    ? !matchesVat(remote, data.taxes[0])
     : remote.exemptionReason !== data.exemptionReason || remote.taxes?.length))
-    return conflict();
+    return { ...conflict(), taxCheck: {
+      count: remote.taxes?.length ?? 0,
+      sameId: remote.taxes?.[0]?.tax?.taxId === data.taxes?.[0]?.taxId,
+      sameRate: remote.taxes?.[0]?.tax?.value === data.taxes?.[0]?.value,
+      sameAssociation: remote.taxes?.[0]?.value === data.taxes?.[0]?.value,
+      grossAvailable: Number.isFinite(remote.priceWithTaxes),
+    } };
   // An unrelated record may already own the reference. Never overwrite it.
   if (remote && !row.remoteId && !same) return conflict();
   const action = !remote
@@ -397,7 +416,9 @@ async function synchronize(connection, companyId, actor, input, write, signal, j
       spec.entity[0].toUpperCase() +
       spec.entity.slice(1) +
       (creating ? "Insert" : "Update");
-    const payload = { ...data };
+    const payload = job && !creating
+      ? { name: data.name, summary: data.summary, price: data.price }
+      : { ...data };
     if (creating && kind === "variant") payload.hasStock = false;
     if (!creating) {
       payload[idKey] = remoteId;
