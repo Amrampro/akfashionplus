@@ -68,7 +68,7 @@ const types = [
   "damage",
   "lost",
   "adjustment",
-  "company_resale",
+  "order_gift",
 ];
 const signed = (value: number) => (value > 0 ? "+" + value : String(value));
 

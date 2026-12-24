@@ -22,7 +22,7 @@ import paymentRoutes from "./payment.routes.js";
 import productRoutes from "./product.routes.js";
 import receiptRoutes from "./receipt.routes.js";
 import rentalRoutes from "./rental.routes.js";
-import resaleRoutes from "./resale.routes.js";
+import giftRoutes from "./gift.routes.js";
 import reviewRoutes from "./review.routes.js";
 import secondHandProposalRoutes from "./secondHandProposal.routes.js";
 import settingRoutes from "./setting.routes.js";
@@ -74,7 +74,8 @@ router.get("/gift-card-types", listGiftCardTypes);
 router.use("/gift-cards", giftCardRoutes);
 router.use("/important-links", importantLinkRoutes);
 router.use("/rentals", rentalRoutes);
-router.use("/resales", resaleRoutes);
+router.use("/gifts", giftRoutes);
+router.use("/resales", giftRoutes); // Existing web and mobile clients
 router.use("/second-hand-proposals", secondHandProposalRoutes);
 router.use("/cashier", cashierRoutes);
 router.use("/reviews", reviewRoutes);

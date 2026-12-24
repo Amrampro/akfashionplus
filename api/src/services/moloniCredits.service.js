@@ -60,8 +60,8 @@ const lists = {
     WHERE i.item_type='rental' AND o.payment_status IN ('paid','partially_refunded','refunded')
     ORDER BY i.id DESC`,
   gifts: `SELECT g.id,o.order_number AS reference,i.product_name AS name,j.document_number AS invoice,
-    g.amount_eur AS amount,g.payout_amount_aoa AS payout,g.status AS giftStatus
-    FROM company_resales g JOIN order_items i ON i.id=g.order_item_id JOIN orders o ON o.id=i.order_id
+    g.amount_eur AS amount,g.value_aoa AS giftValue,g.status AS giftStatus
+    FROM order_gifts g JOIN order_items i ON i.id=g.order_item_id JOIN orders o ON o.id=i.order_id
     LEFT JOIN moloni_order_invoices j ON j.order_id=o.id AND j.company_id=?
     WHERE o.payment_status IN ('paid','partially_refunded','refunded')
     ORDER BY g.id DESC`,

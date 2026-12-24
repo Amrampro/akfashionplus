@@ -25,13 +25,14 @@ export async function listBranches({ q = null, includeInactive = false } = {}) {
        COALESCE(SUM(CASE WHEN o.payment_status IN ('paid', 'partially_refunded') THEN o.total_eur ELSE 0 END), 0) AS revenue_eur,
        SUM(CASE WHEN o.status = 'ready_for_pickup' THEN 1 ELSE 0 END) AS ready_pickups_count,
        COUNT(DISTINCT op.id) AS completed_pickups_count,
+       COUNT(DISTINCT cr.id) AS gifts_count,
        COUNT(DISTINCT cr.id) AS resales_count,
        COUNT(DISTINCT cashier.id) AS cashiers_count,
        MAX(o.created_at) AS last_order_at
      FROM branches b
      LEFT JOIN orders o ON o.branch_id = b.id
      LEFT JOIN order_pickups op ON op.branch_id = b.id
-     LEFT JOIN company_resales cr ON cr.branch_id = b.id
+     LEFT JOIN order_gifts cr ON cr.branch_id = b.id
      LEFT JOIN users cashier ON cashier.branch_id = b.id AND cashier.role = 'cashier'
      WHERE (:includeInactive = 1 OR b.status = 'active')
        AND (:q IS NULL OR b.name LIKE :like OR b.city LIKE :like OR b.code LIKE :like)

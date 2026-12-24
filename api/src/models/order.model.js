@@ -50,7 +50,7 @@ export async function createOrder(payload, connection = db) {
       total_eur,
       exchange_rate_eur_to_aoa,
       total_aoa,
-      resell_to_company,
+      is_gift,
       payment_status,
       status,
       customer_notes
@@ -77,7 +77,7 @@ export async function createOrder(payload, connection = db) {
       payload.total_eur,
       payload.exchange_rate_eur_to_aoa,
       payload.total_aoa,
-      payload.resell_to_company ? 1 : 0,
+      payload.is_gift ? 1 : 0,
       payload.customer_notes,
     ],
   );
@@ -106,7 +106,7 @@ export async function createOrderItem(payload, connection = db) {
       quantity,
       unit_price_eur,
       line_total_eur,
-      resell_to_company,
+      is_gift,
       rental_start_date,
       rental_end_date,
       rental_days,
@@ -128,7 +128,7 @@ export async function createOrderItem(payload, connection = db) {
       payload.quantity,
       payload.unit_price_eur,
       payload.line_total_eur,
-      payload.resell_to_company,
+      payload.is_gift,
       payload.rental_start_date,
       payload.rental_end_date,
       payload.rental_days,
@@ -140,15 +140,15 @@ export async function createOrderItem(payload, connection = db) {
   return result;
 }
 
-export async function createCompanyResale(payload, connection = db) {
+export async function createGift(payload, connection = db) {
   const [result] = await connection.execute(
-    `INSERT INTO company_resales (
+    `INSERT INTO order_gifts (
       order_item_id,
       user_id,
       branch_id,
       amount_eur,
       exchange_rate_eur_to_aoa,
-      payout_amount_aoa,
+      value_aoa,
       beneficiary_name,
       beneficiary_phone,
       status
@@ -160,7 +160,7 @@ export async function createCompanyResale(payload, connection = db) {
       payload.branch_id,
       payload.amount_eur,
       payload.exchange_rate_eur_to_aoa,
-      payload.payout_amount_aoa,
+      payload.value_aoa,
       payload.beneficiary_name,
       payload.beneficiary_phone,
     ],
@@ -247,21 +247,20 @@ export async function listOrders({ user, query: filters = {} }) {
        COUNT(oi.id) AS items_count,
        COALESCE(SUM(CASE WHEN oi.item_type = 'rental' THEN 1 ELSE 0 END), 0) AS rental_items_count,
        COALESCE(SUM(CASE WHEN oi.item_type = 'purchase' THEN 1 ELSE 0 END), 0) AS purchase_items_count,
-       COALESCE(SUM(CASE WHEN oi.resell_to_company = TRUE THEN 1 ELSE 0 END), 0) AS resale_items_count,
-       COALESCE(SUM(cr.payout_amount_aoa), 0) AS resale_payout_amount_aoa,
-       COALESCE(SUM(cr.payout_amount_aoa), 0) AS resale_value_aoa,
+       COALESCE(SUM(CASE WHEN oi.is_gift = TRUE THEN 1 ELSE 0 END), 0) AS gift_items_count,
+       COALESCE(SUM(cr.value_aoa), 0) AS gift_value_aoa,
        CASE
-         WHEN o.resell_to_company = TRUE
-           OR COALESCE(SUM(CASE WHEN oi.resell_to_company = TRUE OR cr.id IS NOT NULL THEN 1 ELSE 0 END), 0) > 0
+         WHEN o.is_gift = TRUE
+           OR COALESCE(SUM(CASE WHEN oi.is_gift = TRUE OR cr.id IS NOT NULL THEN 1 ELSE 0 END), 0) > 0
          THEN TRUE
          ELSE FALSE
-       END AS resale_requested,
-       GROUP_CONCAT(DISTINCT cr.status ORDER BY cr.status SEPARATOR ', ') AS resale_statuses
+       END AS gift_requested,
+       GROUP_CONCAT(DISTINCT cr.status ORDER BY cr.status SEPARATOR ', ') AS gift_statuses
      FROM orders o
      INNER JOIN users u ON u.id = o.user_id
      LEFT JOIN branches b ON b.id = o.branch_id
      LEFT JOIN order_items oi ON oi.order_id = o.id
-     LEFT JOIN company_resales cr ON cr.order_item_id = oi.id
+     LEFT JOIN order_gifts cr ON cr.order_item_id = oi.id
      ${sqlWhere}
      GROUP BY o.id, u.first_name, u.last_name, u.email, u.phone, b.name
      ORDER BY o.created_at DESC
@@ -291,34 +290,28 @@ export async function findOrderById(orderId, user) {
        COALESCE((
          SELECT COUNT(*)
          FROM order_items oi
-         LEFT JOIN company_resales cr ON cr.order_item_id = oi.id
+         LEFT JOIN order_gifts cr ON cr.order_item_id = oi.id
          WHERE oi.order_id = o.id
-           AND (oi.resell_to_company = TRUE OR cr.id IS NOT NULL)
-       ), 0) AS resale_items_count,
+           AND (oi.is_gift = TRUE OR cr.id IS NOT NULL)
+       ), 0) AS gift_items_count,
        COALESCE((
-         SELECT SUM(cr.payout_amount_aoa)
+         SELECT SUM(cr.value_aoa)
          FROM order_items oi
-         INNER JOIN company_resales cr ON cr.order_item_id = oi.id
+         INNER JOIN order_gifts cr ON cr.order_item_id = oi.id
          WHERE oi.order_id = o.id
-       ), 0) AS resale_payout_amount_aoa,
-       COALESCE((
-         SELECT SUM(cr.payout_amount_aoa)
-         FROM order_items oi
-         INNER JOIN company_resales cr ON cr.order_item_id = oi.id
-         WHERE oi.order_id = o.id
-       ), 0) AS resale_value_aoa,
+       ), 0) AS gift_value_aoa,
        CASE
-         WHEN o.resell_to_company = TRUE
+         WHEN o.is_gift = TRUE
            OR EXISTS (
              SELECT 1
              FROM order_items oi
-             LEFT JOIN company_resales cr ON cr.order_item_id = oi.id
+             LEFT JOIN order_gifts cr ON cr.order_item_id = oi.id
              WHERE oi.order_id = o.id
-               AND (oi.resell_to_company = TRUE OR cr.id IS NOT NULL)
+               AND (oi.is_gift = TRUE OR cr.id IS NOT NULL)
            )
          THEN TRUE
          ELSE FALSE
-       END AS resale_requested
+       END AS gift_requested
      FROM orders o
      INNER JOIN users u ON u.id = o.user_id
      LEFT JOIN branches b ON b.id = o.branch_id
@@ -338,26 +331,26 @@ export async function listOrderItems(orderId) {
     `SELECT
       oi.*,
       (SELECT SUM(a.returned_quantity) FROM sale_cost_allocations a WHERE a.order_item_id = oi.id) AS returned_quantity,
-      cr.id AS resale_id,
-      cr.amount_eur AS resale_amount_eur,
-      cr.exchange_rate_eur_to_aoa AS resale_exchange_rate_eur_to_aoa,
-      cr.payout_amount_aoa AS resale_payout_amount_aoa,
-      cr.beneficiary_name AS resale_beneficiary_name,
-      cr.beneficiary_phone AS resale_beneficiary_phone,
-      cr.status AS resale_status,
-      cr.requested_at AS resale_requested_at,
-      cr.approved_at AS resale_approved_at,
-      cr.paid_at AS resale_paid_at,
-      cr.identity_document_type AS resale_identity_document_type,
-      cr.identity_document_number AS resale_identity_document_number,
-      cr.notes AS resale_notes,
-      b.name AS resale_branch_name,
-      b.city AS resale_branch_city,
-      CONCAT(cashier.first_name, ' ', cashier.last_name) AS resale_cashier_name,
+      cr.id AS gift_id,
+      cr.amount_eur AS gift_amount_eur,
+      cr.exchange_rate_eur_to_aoa AS gift_exchange_rate_eur_to_aoa,
+      cr.value_aoa AS gift_value_aoa,
+      cr.beneficiary_name AS gift_beneficiary_name,
+      cr.beneficiary_phone AS gift_beneficiary_phone,
+      cr.status AS gift_status,
+      cr.requested_at AS gift_requested_at,
+      cr.approved_at AS gift_approved_at,
+      cr.processed_at AS gift_processed_at,
+      cr.identity_document_type AS gift_identity_document_type,
+      cr.identity_document_number AS gift_identity_document_number,
+      cr.notes AS gift_notes,
+      b.name AS gift_branch_name,
+      b.city AS gift_branch_city,
+      CONCAT(cashier.first_name, ' ', cashier.last_name) AS gift_cashier_name,
       COALESCE(img.image_url, '') AS image_url,
       COALESCE(img.alt_text, oi.product_name) AS image_alt_text
      FROM order_items oi
-     LEFT JOIN company_resales cr ON cr.order_item_id = oi.id
+     LEFT JOIN order_gifts cr ON cr.order_item_id = oi.id
      LEFT JOIN branches b ON b.id = cr.branch_id
      LEFT JOIN users cashier ON cashier.id = cr.cashier_id
      LEFT JOIN product_images img ON img.id = (
@@ -512,7 +505,7 @@ export default {
   lockCheckoutItems,
   createOrder,
   createOrderItem,
-  createCompanyResale,
+  createGift,
   convertCart,
   listOrders,
   findOrderById,

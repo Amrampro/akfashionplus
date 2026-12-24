@@ -140,7 +140,7 @@ async function rentalReceipt(orderItemId, language) {
   };
 }
 
-async function resaleReceipt(resaleId, language) {
+async function giftReceipt(giftId, language) {
   const { t, value, eur, aoa, date } = receiptLocale(language);
   const rows = await query(
     `SELECT cr.*, o.order_number, o.created_at,
@@ -150,7 +150,7 @@ async function resaleReceipt(resaleId, language) {
       b.name AS branch_name,
       b.city AS branch_city,
       CONCAT(cashier.first_name, ' ', cashier.last_name) AS cashier_name
-     FROM company_resales cr
+     FROM order_gifts cr
      INNER JOIN order_items oi ON oi.id = cr.order_item_id
      INNER JOIN orders o ON o.id = oi.order_id
      INNER JOIN users u ON u.id = cr.user_id
@@ -158,33 +158,62 @@ async function resaleReceipt(resaleId, language) {
      LEFT JOIN users cashier ON cashier.id = cr.cashier_id
      WHERE cr.id = :id
      LIMIT 1`,
-    { id: resaleId },
+    { id: giftId },
   );
-  const resale = rows[0];
-  if (!resale) return null;
+  const gift = rows[0];
+  if (!gift) return null;
   const currency = await currencyLabel();
 
   return {
-    filename: `recu-revente-${resale.order_number}-${resale.id}.pdf`,
-    title: `${t("receipt")} - ${t("resale")}`,
+    filename: `recu-cadeau-${gift.order_number}-${gift.id}.pdf`,
+    title: `${t("receipt")} - ${t("gift")}`,
     language,
-    status: resale.status,
+    status: gift.status,
     lines: [
-      `${t("reference")}: ${resale.order_number}`,
-      `${t("type")}: ${t("resalePayout")}`,
-      `${t("customer")}: ${resale.customer_name} - ${resale.customer_email}`,
-      `${t("beneficiary")}: ${resale.beneficiary_name || "-"} - ${resale.beneficiary_phone || "-"}`,
-      `${t("item")}: ${resale.product_name} (${resale.sku || "-"})`,
-      `${t("variant")}: ${resale.size || "-"} / ${resale.color || "-"}`,
-      `${t("eurValue")}: ${eur(resale.amount_eur)}`,
-      `${t("rate")}: 1 EUR = ${Number(resale.exchange_rate_eur_to_aoa || 0)} ${currency}`,
-      `${t("payout")}: ${aoa(resale.payout_amount_aoa, currency)}`,
-      `${t("branch")}: ${resale.branch_name || "-"} ${resale.branch_city || ""}`,
-      `${t("cashier")}: ${resale.cashier_name || "-"}`,
-      `${t("document")}: ${resale.identity_document_type || "-"} ${resale.identity_document_number || ""}`,
-      `${t("status")}: ${value(resale.status)}`,
-      `${t("requestedAt")}: ${date(resale.requested_at)}`,
-      `${t("payment")}: ${date(resale.paid_at)}`,
+      `${t("reference")}: ${gift.order_number}`,
+      `${t("type")}: ${t("giftPickup")}`,
+      `${t("customer")}: ${gift.customer_name} - ${gift.customer_email}`,
+      `${t("beneficiary")}: ${gift.beneficiary_name || "-"} - ${gift.beneficiary_phone || "-"}`,
+      `${t("item")}: ${gift.product_name} (${gift.sku || "-"})`,
+      `${t("variant")}: ${gift.size || "-"} / ${gift.color || "-"}`,
+      `${t("eurValue")}: ${eur(gift.amount_eur)}`,
+      `${t("rate")}: 1 EUR = ${Number(gift.exchange_rate_eur_to_aoa || 0)} ${currency}`,
+      `${t("giftValue")}: ${aoa(gift.value_aoa, currency)}`,
+      `${t("branch")}: ${gift.branch_name || "-"} ${gift.branch_city || ""}`,
+      `${t("cashier")}: ${gift.cashier_name || "-"}`,
+      `${t("document")}: ${gift.identity_document_type || "-"} ${gift.identity_document_number || ""}`,
+      `${t("status")}: ${value(gift.status)}`,
+      `${t("requestedAt")}: ${date(gift.requested_at)}`,
+      `${t("handover")}: ${date(gift.processed_at)}`,
+    ],
+  };
+}
+
+// Internal record, not a supplier invoice or an automatic margin approval.
+async function purchaseRecord(id, language) {
+  const [purchase] = await query(
+    `SELECT p.proposal_number, p.item_type, p.brand, p.size, p.color, p.final_price_eur,
+            p.paid_at, p.payment_reference, p.user_id, u.first_name, u.last_name
+     FROM second_hand_proposals p JOIN users u ON u.id = p.user_id
+     WHERE p.id = :id AND p.status IN ('paid','completed')
+       AND p.paid_at IS NOT NULL AND p.final_price_eur > 0`,
+    { id },
+  );
+  if (!purchase) return null;
+  const { t, eur, date } = receiptLocale(language);
+  return {
+    filename: `compra-segunda-mao-${id}.pdf`,
+    title: t("purchaseRecord"),
+    language,
+    status: "paid",
+    lines: [
+      `${t("reference")}: ${purchase.proposal_number}`,
+      `${t("seller")}: ${purchase.first_name} ${purchase.last_name} (#${purchase.user_id})`,
+      `${t("item")}: ${[purchase.item_type, purchase.brand, purchase.size, purchase.color].filter(Boolean).join(" / ")}`,
+      `${t("purchasePrice")}: ${eur(purchase.final_price_eur)}`,
+      `${t("date")}: ${date(purchase.paid_at)}`,
+      `${t("paymentReference")}: ${purchase.payment_reference || "-"}`,
+      t("internalOnly"),
     ],
   };
 }
@@ -195,6 +224,8 @@ export async function downloadReceipt(req, res) {
     return fail(res, 422, "Invalid receipt id");
   }
 
+  if (req.params.type === "second_hand" && req.user.role !== "admin")
+    return fail(res, 403, "Access denied");
   if (req.user.role === "user" && req.params.type === "order") {
     const owned = await query("SELECT id FROM orders WHERE id = :id AND user_id = :user_id", { id, user_id: req.user.id });
     if (!owned.length) return fail(res, 404, "Receipt not found");
@@ -202,10 +233,12 @@ export async function downloadReceipt(req, res) {
   const builders = {
     order: orderReceipt,
     rental: rentalReceipt,
-    resale: resaleReceipt,
+    gift: giftReceipt,
+    resale: giftReceipt, // Existing web and mobile builds
+    second_hand: purchaseRecord,
   };
   const builder = builders[req.params.type];
-  if (!builder) return fail(res, 404, "Receipt type not found");
+  if (!Object.hasOwn(builders, req.params.type)) return fail(res, 404, "Receipt type not found");
 
   const payload = await builder(id, receiptLanguage(req));
   if (!payload) return fail(res, 404, "Receipt not found");

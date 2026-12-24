@@ -20,7 +20,7 @@
 -- Main currency:
 --   EUR
 --
--- Secondary display / Angola payout currency:
+-- Secondary display currency for Angola:
 --   AOA
 --
 -- IMPORTANT:
@@ -56,7 +56,9 @@ DROP TABLE IF EXISTS gift_card_transactions;
 DROP TABLE IF EXISTS payments;
 DROP TABLE IF EXISTS stripe_webhook_events;
 
+DROP VIEW IF EXISTS v_company_resale_liability;
 DROP TABLE IF EXISTS company_resales;
+DROP TABLE IF EXISTS order_gifts;
 DROP TABLE IF EXISTS order_pickups;
 DROP TABLE IF EXISTS order_status_history;
 DROP TABLE IF EXISTS order_items;
@@ -523,7 +525,7 @@ COLLATE=utf8mb4_unicode_ci;
 -- ============================================================
 --
 -- Customer-owned clothes proposed to AK Fashion Plus.
--- This is intentionally separate from company_resales.
+-- This is intentionally separate from physical gifts.
 --
 -- ============================================================
 
@@ -859,7 +861,7 @@ CREATE TABLE inventory_movements (
         'damage',
         'lost',
         'adjustment',
-        'company_resale'
+        'order_gift'
     ) NOT NULL,
 
     quantity_change INT NOT NULL,
@@ -1302,10 +1304,10 @@ CREATE TABLE orders (
     total_aoa DECIMAL(18, 2) NOT NULL,
 
     -- ========================================================
-    -- COMPANY RESALE
+    -- PHYSICAL GIFT
     -- ========================================================
 
-    resell_to_company BOOLEAN NOT NULL DEFAULT FALSE,
+    is_gift BOOLEAN NOT NULL DEFAULT FALSE,
 
     -- ========================================================
     -- PAYMENT STATUS
@@ -1421,10 +1423,10 @@ CREATE TABLE order_items (
     line_total_eur DECIMAL(12, 2) NOT NULL,
 
     -- ========================================================
-    -- PURCHASE / COMPANY RESALE
+    -- PURCHASE / PHYSICAL GIFT
     -- ========================================================
 
-    resell_to_company BOOLEAN NOT NULL DEFAULT FALSE,
+    is_gift BOOLEAN NOT NULL DEFAULT FALSE,
 
     -- ========================================================
     -- RENTAL INFORMATION
@@ -1553,8 +1555,7 @@ COLLATE=utf8mb4_unicode_ci;
 --
 -- Physical clothing/rental handovers at a branch.
 --
--- This is NOT for cash payouts from company resales.
--- Those are handled in company_resales.
+-- Gifts are tracked per article in order_gifts.
 --
 -- ============================================================
 
@@ -1609,32 +1610,12 @@ COLLATE=utf8mb4_unicode_ci;
 
 
 -- ============================================================
--- 19. COMPANY RESALES
--- ============================================================
---
--- Customer buys a product, but chooses:
---
--- "Resell to AK Fashion Plus"
---
--- The clothing is NOT handed to the customer.
---
--- Instead, the beneficiary can collect the equivalent
--- amount in AOA at an AK Fashion Plus branch.
---
---
--- Example:
---
--- item = 200 EUR
---
--- exchange rate snapshot:
--- 1 EUR = 1,200 AOA
---
--- payout:
--- 240,000 AOA
---
+-- 19. PHYSICAL GIFTS
+-- The beneficiary receives the goods. The AOA value is indicative only.
+-- A later second-hand sale requires a separate proposal.
 -- ============================================================
 
-CREATE TABLE company_resales (
+CREATE TABLE order_gifts (
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
 
     order_item_id BIGINT UNSIGNED NOT NULL UNIQUE,
@@ -1647,7 +1628,7 @@ CREATE TABLE company_resales (
 
     exchange_rate_eur_to_aoa DECIMAL(18, 6) NOT NULL,
 
-    payout_amount_aoa DECIMAL(18, 2) NOT NULL,
+    value_aoa DECIMAL(18, 2) NOT NULL,
 
     beneficiary_name VARCHAR(200) NOT NULL,
 
@@ -1656,8 +1637,8 @@ CREATE TABLE company_resales (
     status ENUM(
         'pending',
         'approved',
-        'ready_for_payout',
-        'paid',
+        'ready_for_pickup',
+        'processed',
         'rejected',
         'cancelled'
     ) NOT NULL DEFAULT 'pending',
@@ -1674,7 +1655,7 @@ CREATE TABLE company_resales (
 
     approved_at DATETIME NULL,
 
-    paid_at DATETIME NULL,
+    processed_at DATETIME NULL,
 
     approved_by BIGINT UNSIGNED NULL,
 
@@ -1684,36 +1665,36 @@ CREATE TABLE company_resales (
         DEFAULT CURRENT_TIMESTAMP
         ON UPDATE CURRENT_TIMESTAMP,
 
-    CONSTRAINT fk_company_resales_order_item
+    CONSTRAINT fk_order_gifts_order_item
         FOREIGN KEY (order_item_id)
         REFERENCES order_items(id)
         ON DELETE RESTRICT,
 
-    CONSTRAINT fk_company_resales_user
+    CONSTRAINT fk_order_gifts_user
         FOREIGN KEY (user_id)
         REFERENCES users(id)
         ON DELETE RESTRICT,
 
-    CONSTRAINT fk_company_resales_branch
+    CONSTRAINT fk_order_gifts_branch
         FOREIGN KEY (branch_id)
         REFERENCES branches(id)
         ON DELETE RESTRICT,
 
-    CONSTRAINT fk_company_resales_cashier
+    CONSTRAINT fk_order_gifts_cashier
         FOREIGN KEY (cashier_id)
         REFERENCES users(id)
         ON DELETE SET NULL,
 
-    CONSTRAINT fk_company_resales_approved_by
+    CONSTRAINT fk_order_gifts_approved_by
         FOREIGN KEY (approved_by)
         REFERENCES users(id)
         ON DELETE SET NULL,
 
-    INDEX idx_company_resales_user (user_id),
-    INDEX idx_company_resales_branch (branch_id),
-    INDEX idx_company_resales_status (status),
-    INDEX idx_company_resales_cashier (cashier_id),
-    INDEX idx_company_resales_created (created_at)
+    INDEX idx_order_gifts_user (user_id),
+    INDEX idx_order_gifts_branch (branch_id),
+    INDEX idx_order_gifts_status (status),
+    INDEX idx_order_gifts_cashier (cashier_id),
+    INDEX idx_order_gifts_created (created_at)
 
 ) ENGINE=InnoDB
 DEFAULT CHARSET=utf8mb4
@@ -2175,7 +2156,7 @@ COLLATE=utf8mb4_unicode_ci;
 -- - gift card received
 -- - rental due
 -- - payment successful
--- - company resale ready
+-- - gift ready for pickup
 --
 -- ============================================================
 
@@ -2232,7 +2213,7 @@ COLLATE=utf8mb4_unicode_ci;
 -- exchange_rate.updated
 -- gift_card.created
 -- gift_card.balance_adjusted
--- company_resale.paid
+-- order_gift.processed
 -- product.updated
 -- cashier.created
 -- order.cancelled
@@ -2459,14 +2440,14 @@ WHERE status = 'active';
 
 
 -- ============================================================
--- COMPANY RESALE CASH LIABILITY BY BRANCH
+-- GIFTS AWAITING COLLECTION BY BRANCH
 -- ============================================================
 --
--- Amount of cash branches need to prepare.
+-- Indicative value of goods awaiting collection.
 --
 -- ============================================================
 
-CREATE OR REPLACE VIEW v_company_resale_liability AS
+CREATE OR REPLACE SQL SECURITY INVOKER VIEW v_pending_order_gifts AS
 
 SELECT
     cr.branch_id,
@@ -2481,18 +2462,18 @@ SELECT
     ) AS total_eur,
 
     COALESCE(
-        SUM(cr.payout_amount_aoa),
+        SUM(cr.value_aoa),
         0
     ) AS total_aoa
 
-FROM company_resales cr
+FROM order_gifts cr
 
 INNER JOIN branches b
     ON b.id = cr.branch_id
 
 WHERE cr.status IN (
     'approved',
-    'ready_for_payout'
+    'ready_for_pickup'
 )
 
 GROUP BY

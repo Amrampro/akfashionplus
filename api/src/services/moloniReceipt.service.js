@@ -78,7 +78,7 @@ export async function receiptPlan(connection, job) {
     requireValue(issueApproved(companyId, job.fiscal_revision), "approval");
   const [[order]] = await connection.execute(
     `SELECT o.user_id,o.total_eur,o.subtotal_eur,o.shipping_total_eur,o.discount_total_eur,
-       o.paid_total_eur,o.refunded_total_eur,o.payment_status,o.status,o.resell_to_company,
+       o.paid_total_eur,o.refunded_total_eur,o.payment_status,o.status,o.is_gift,
        o.fulfillment_type,o.shipping_country_code,b.country_code AS branchCountry,
        IF(o.fulfillment_type='pickup',b.postal_code,o.shipping_postal_code) AS postalCode,
        UNIX_TIMESTAMP(o.paid_at)*1000 AS paidAt
@@ -134,7 +134,7 @@ export async function receiptPlan(connection, job) {
   requireValue(positiveId(customerId), "customerLink");
 
   const [lines] = await connection.execute(
-    `SELECT i.id,i.item_type,i.resell_to_company,i.product_variant_id AS variantId,
+    `SELECT i.id,i.item_type,i.is_gift,i.product_variant_id AS variantId,
        EXISTS (SELECT 1 FROM moloni_tax_reviews r WHERE r.company_id=l.company_id
         AND r.subject='item' AND r.subject_id=i.id) AS underReview,
        i.product_name,i.size,i.color,i.condition_type,i.quantity AS qty,
@@ -146,15 +146,18 @@ export async function receiptPlan(connection, job) {
        DATE_FORMAT(i.rental_end_date,'%Y-%m-%d') AS endDate,
        g.status AS giftStatus
      FROM order_items i LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind='variant'
-       AND l.local_id=i.product_variant_id LEFT JOIN company_resales g ON g.order_item_id=i.id
+       AND l.local_id=i.product_variant_id LEFT JOIN order_gifts g ON g.order_item_id=i.id
        WHERE i.order_id=? ORDER BY i.id`,
     [companyId, orderId],
   );
   requireValue(
     lines.length &&
-      !!order.resell_to_company === lines.some((i) => i.resell_to_company),
+      !!order.is_gift === lines.some((i) => i.is_gift),
     "specialCase",
   );
+  // A gift is merchandise. Cross-border handover needs export review, not a payment service.
+  if (lines.some(i => i.giftStatus || i.is_gift))
+    throw new InvoiceProblem("operationsReview");
   const subtotal = lines.reduce((sum, i) => sum + cents(i.total), 0);
   requireValue(
     subtotal === cents(order.subtotal_eur) &&
@@ -166,7 +169,7 @@ export async function receiptPlan(connection, job) {
   // An old generic FR approval is not an approval of the new operations.
   if (order.shipping_total_eur || lines.some(i => i.item_type === "rental"))
     requireValue(job.mode === "draft", "operationsReview");
-  const used=lines.filter(i=>i.condition_type==="second_hand" && i.item_type==="purchase" && !i.resell_to_company);
+  const used=lines.filter(i=>i.condition_type==="second_hand" && i.item_type==="purchase");
   if(used.length) {
     requireValue(job.mode==="draft","specialCase");
     const lots=await saleMarginEvidence(connection,used.map(i=>i.id));
@@ -187,7 +190,6 @@ export async function receiptPlan(connection, job) {
     const name = [i.product_name, i.size, i.color].filter(Boolean).join(" · ");
     if (i.item_type === "rental") {
       requireValue(
-        !i.resell_to_company &&
           !i.giftStatus &&
           positiveId(i.rental_days) &&
           i.rental_days === i.duration &&
@@ -215,8 +217,6 @@ export async function receiptPlan(connection, job) {
         i.price,
         fee / 100,
       );
-    } else if (i.resell_to_company) {
-      throw new InvoiceProblem("operationsReview");
     } else {
       requireValue(i.item_type === "purchase" && !i.giftStatus, "specialCase");
       requireValue(["new", "second_hand"].includes(i.condition_type), "specialCase");

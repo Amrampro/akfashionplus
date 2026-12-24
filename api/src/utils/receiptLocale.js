@@ -1,7 +1,7 @@
 // Shared by receipt builders and the PDF renderer; never translate customer data.
 const labels = {
   receipt: ['Reçu AK Fashion Plus', 'AK Fashion Plus receipt', 'Recibo AK Fashion Plus'],
-  order: ['Commande', 'Order', 'Encomenda'], rental: ['Location', 'Rental', 'Aluguer'], resale: ['Cadeau offert', 'Gift offered', 'Presente oferecido'],
+  order: ['Commande', 'Order', 'Encomenda'], rental: ['Location', 'Rental', 'Aluguer'], gift: ['Cadeau offert', 'Gift offered', 'Presente oferecido'],
   reference: ['Référence', 'Reference', 'Referência'], type: ['Type', 'Type', 'Tipo'],
   customer: ['Client', 'Customer', 'Cliente'], beneficiary: ['Bénéficiaire', 'Recipient', 'Beneficiário'],
   address: ['Adresse', 'Address', 'Morada'], branch: ['Guichet', 'Counter', 'Balcão'],
@@ -13,7 +13,7 @@ const labels = {
   deliveryItem: ['Livraison article', 'Item delivery', 'Entrega do artigo'],
   pickupItem: ['Retrait article', 'Item collection', 'Levantamento do artigo'],
   rentalItem: ['Location article', 'Item rental', 'Aluguer do artigo'],
-  resalePayout: ['Cadeau au guichet', 'Gift at the counter', 'Presente no balcao'],
+  giftPickup: ['Cadeau au guichet', 'Gift at the counter', 'Presente no balcao'],
   item: ['Article', 'Item', 'Artigo'], variant: ['Variante', 'Variant', 'Variante'],
   start: ['Départ', 'Start', 'Início'], return: ['Retour prévu', 'Expected return', 'Devolução prevista'],
   days: ['Nombre de jours', 'Number of days', 'Número de dias'], dayUnit: ['jour(s)', 'day(s)', 'dia(s)'],
@@ -23,14 +23,20 @@ const labels = {
   rentalStatus: ['Statut location', 'Rental status', 'Estado do aluguer'],
   orderDate: ['Date commande', 'Order date', 'Data da encomenda'],
   eurValue: ['Valeur EUR', 'EUR value', 'Valor EUR'], rate: ['Taux', 'Exchange rate', 'Taxa de câmbio'],
-  payout: ['Montant retiré équivalent', 'Equivalent payout amount', 'Montante equivalente pago'],
+  giftValue: ['Valeur indicative', 'Indicative value', 'Valor indicativo'],
+  handover: ['Traitement au guichet', 'Counter processing', 'Tratamento ao balcão'],
+  purchaseRecord: ['Achat de seconde main', 'Second-hand purchase', 'Compra em segunda mão'],
+  seller: ['Vendeur', 'Seller', 'Vendedor'],
+  purchasePrice: ['Prix d’achat', 'Purchase price', 'Preço de compra'],
+  paymentReference: ['Référence du paiement', 'Payment reference', 'Referência de pagamento'],
+  internalOnly: ['Relevé interne. Ne remplace pas une facture.', 'Internal record. Not an invoice.', 'Registo interno. Não substitui uma fatura.'],
   cashier: ['Caissier', 'Cashier', 'Operador de caixa'], document: ['Document', 'Document', 'Documento'],
   requestedAt: ['Demande', 'Requested', 'Pedido'],
 };
 const values = {
   partially_refunded: ['Partiellement remboursé', 'Partially refunded', 'Parcialmente reembolsado'],
   pending_payment: ['En attente de paiement', 'Awaiting payment', 'A aguardar pagamento'],
-  ready_for_payout: ['Prêt au paiement', 'Ready for payout', 'Pronto para pagamento'],
+  processed: ['Traité', 'Processed', 'Processado'],
   requires_action: ['Action requise', 'Action required', 'Ação necessária'],
   succeeded: ['Réussi', 'Succeeded', 'Concluído'],
   gift_card_purchase: ['Achat de carte cadeau', 'Gift card purchase', 'Compra de cartão-presente'],
@@ -54,7 +60,7 @@ const values = {
   purchase: ['Achat', 'Purchase', 'Compra'], order: ['Commande', 'Order', 'Encomenda'],
   rental: ['Location', 'Rental', 'Aluguer'], rental_deposit: ['Caution de location', 'Rental deposit', 'Caução de aluguer'],
   rental_late_fee: ['Frais de retard', 'Late fee', 'Taxa de atraso'], rental_damage_fee: ['Frais de dommage', 'Damage fee', 'Taxa por danos'],
-  resale: ['Cadeau offert', 'Gift offered', 'Presente oferecido'], refund: ['Remboursement', 'Refund', 'Reembolso'],
+  gift: ['Cadeau offert', 'Gift offered', 'Presente oferecido'], refund: ['Remboursement', 'Refund', 'Reembolso'],
 };
 
 export function normalizeReceiptLanguage(value) {

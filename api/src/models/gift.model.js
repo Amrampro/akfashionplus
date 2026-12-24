@@ -1,6 +1,6 @@
 import { db, query } from "../config/database.js";
 
-export async function listResales(user, filters = {}) {
+export async function listGifts(user, filters = {}) {
   return query(
     `SELECT
       cr.*,
@@ -24,7 +24,7 @@ export async function listResales(user, filters = {}) {
       cashier.email AS cashier_email,
       CONCAT(approver.first_name, ' ', approver.last_name) AS approved_by_name,
       COALESCE(img.image_url, '') AS image_url
-     FROM company_resales cr
+     FROM order_gifts cr
      INNER JOIN order_items oi ON oi.id = cr.order_item_id
      INNER JOIN orders o ON o.id = oi.order_id
      INNER JOIN users customer ON customer.id = cr.user_id
@@ -68,45 +68,45 @@ export async function listResales(user, filters = {}) {
   );
 }
 
-export async function lockResale(resaleId, connection = db) {
+export async function lockGift(giftId, connection = db) {
   const [rows] = await connection.execute(
-    "SELECT * FROM company_resales WHERE id = ? FOR UPDATE",
-    [resaleId],
+    "SELECT * FROM order_gifts WHERE id = ? FOR UPDATE",
+    [giftId],
   );
   return rows[0] || null;
 }
 
-export async function updateResaleStatus(resaleId, payload, connection = db) {
+export async function updateGiftStatus(giftId, payload, connection = db) {
   return connection.execute(
-    `UPDATE company_resales
+    `UPDATE order_gifts
      SET status = :status,
       notes = COALESCE(:notes, notes),
-      approved_by = IF(:status IN ('approved', 'ready_for_payout'), :approved_by, approved_by),
-      approved_at = IF(:status IN ('approved', 'ready_for_payout'), NOW(), approved_at)
+      approved_by = IF(:status IN ('approved', 'ready_for_pickup'), :approved_by, approved_by),
+      approved_at = IF(:status IN ('approved', 'ready_for_pickup'), NOW(), approved_at)
      WHERE id = :id`,
-    { id: resaleId, ...payload },
+    { id: giftId, ...payload },
   );
 }
 
-export async function payResale(resaleId, payload, connection = db) {
+export async function collectGift(giftId, payload, connection = db) {
   const [result] = await connection.execute(
-    `UPDATE company_resales
-     SET status = 'paid',
+    `UPDATE order_gifts
+     SET status = 'processed',
       cashier_id = ?,
       identity_document_type = ?,
       identity_document_number = ?,
       notes = ?,
-      paid_at = NOW()
-     WHERE id = ? AND status <> 'paid'`,
+      processed_at = NOW()
+     WHERE id = ? AND status <> 'processed'`,
     [
       payload.cashier_id,
       payload.identity_document_type,
       payload.identity_document_number,
       payload.notes,
-      resaleId,
+      giftId,
     ],
   );
   return result;
 }
 
-export default { listResales, lockResale, updateResaleStatus, payResale };
+export default { listGifts, lockGift, updateGiftStatus, collectGift };

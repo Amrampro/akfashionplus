@@ -1,6 +1,6 @@
 import { appConfig } from "../config/app";
 
-type ReceiptType = "order" | "rental" | "resale";
+type ReceiptType = "order" | "rental" | "resale" | "second_hand";
 
 export async function downloadReceipt(type: ReceiptType, id: number | string) {
   const token =

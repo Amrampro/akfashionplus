@@ -34,7 +34,7 @@ export function market(country) {
 
 export function eligibleReason(code, item, order) {
   const place = market(order.country);
-  if (!Object.hasOwn(reasons, code) || place === "unknown" || item.gift)
+  if (!Object.hasOwn(reasons, code) || place === "unknown")
     return false;
   const goods = item.type === "purchase";
   if (code === "M13")
@@ -46,7 +46,8 @@ export function eligibleReason(code, item, order) {
     );
   if (code === "M05")
     return (
-      goods && place === "international" && order.fulfillment === "delivery"
+      goods && place === "international" &&
+      (order.fulfillment === "delivery" || (order.country === "AO" && order.fulfillment === "pickup"))
     );
   if (code === "M16")
     return (
@@ -204,7 +205,6 @@ export function rentalAccount(item, entries, continental) {
 }
 
 export function classifyItem(item) {
-  if (item.gift) return "gift";
   if (item.type === "rental") return "rental";
   if (item.type === "purchase" && item.condition === "new") return "sale";
   if (item.type === "purchase" && item.condition === "second_hand")
@@ -262,6 +262,7 @@ export function prepareOperation(order, items, entries, rates = []) {
       id: i.id,
       kind,
       name: i.name,
+      gift: Boolean(i.gift),
       gross,
       deposit,
       category: i.category,
@@ -284,7 +285,7 @@ export function prepareOperation(order, items, entries, rates = []) {
     ) {
       row.margin = gross - i.cost;
     }
-    if (!amount(gross) || !amount(deposit) || kind === "unknown") review = true;
+    if (i.gift || !amount(gross) || !amount(deposit) || kind === "unknown") review = true;
     if (kind === "rental") {
       row.account = rentalAccount(
         { ...i, gross, paidAt: order.paidAt },

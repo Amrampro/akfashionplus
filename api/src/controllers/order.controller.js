@@ -1,3 +1,4 @@
+import { isGiftRequest, orderWithGiftAliases } from "../utils/giftCompatibility.js";
 import { db, stockTransaction as transaction } from "../config/database.js";
 import { issuedInvoice, queuePaidOrder } from "../services/moloniInvoices.service.js";
 import {
@@ -61,7 +62,7 @@ async function currentRate(connection = db) {
 
 async function resolveDeliveryPrice(req, connection = db) {
   const fulfillmentType = req.body.fulfillment_type || "pickup";
-  if (fulfillmentType !== "delivery" || req.body.resell_to_company) {
+  if (fulfillmentType !== "delivery" || isGiftRequest(req.body)) {
     return { countryCode: null, shipping: 0 };
   }
 
@@ -85,7 +86,7 @@ async function resolveDeliveryPrice(req, connection = db) {
   };
 }
 
-async function resolveResaleBranchId(requestedBranchId, connection = db) {
+async function resolveGiftBranchId(requestedBranchId, connection = db) {
   if (requestedBranchId) return Number(requestedBranchId);
 
   const [rows] = await connection.execute(
@@ -277,8 +278,8 @@ export async function checkout(req, res) {
     }
 
     const rate = await currentRate(connection);
-    const resaleBranchId = req.body.resell_to_company
-      ? await resolveResaleBranchId(req.body.branch_id, connection)
+    const giftBranchId = isGiftRequest(req.body)
+      ? await resolveGiftBranchId(req.body.branch_id, connection)
       : null;
     const subtotal = money(
       items.reduce((sum, item) => sum + lineTotal(item), 0),
@@ -310,7 +311,7 @@ export async function checkout(req, res) {
         total_eur: total,
         exchange_rate_eur_to_aoa: rate,
         total_aoa: toAoa(total, rate),
-        resell_to_company: Boolean(req.body.resell_to_company),
+        is_gift: isGiftRequest(req.body),
         customer_notes: req.body.customer_notes || null,
       },
       connection,
@@ -335,9 +336,9 @@ export async function checkout(req, res) {
               ? item.rental_price_per_day_eur
               : item.sale_price_eur,
           line_total_eur: total,
-          resell_to_company:
+          is_gift:
             item.item_type === "purchase" &&
-            Boolean(req.body.resell_to_company),
+            isGiftRequest(req.body),
           rental_start_date: item.rental_start_date,
           rental_end_date: item.rental_end_date,
           rental_days: item.rental_days,
@@ -349,21 +350,21 @@ export async function checkout(req, res) {
         connection,
       );
 
-      if (req.body.resell_to_company && item.item_type === "purchase") {
+      if (isGiftRequest(req.body) && item.item_type === "purchase") {
         if (!req.body.beneficiary_name) {
           throw Object.assign(new Error("Beneficiary is required for a gift"), {
             status: 422,
           });
         }
 
-        await Order.createCompanyResale(
+        await Order.createGift(
           {
             order_item_id: orderItemResult.insertId,
             user_id: req.user.id,
-            branch_id: resaleBranchId,
+            branch_id: giftBranchId,
             amount_eur: total,
             exchange_rate_eur_to_aoa: rate,
-            payout_amount_aoa: toAoa(total, rate),
+            value_aoa: toAoa(total, rate),
             beneficiary_name: req.body.beneficiary_name,
             beneficiary_phone: req.body.beneficiary_phone || null,
           },
@@ -510,8 +511,8 @@ export async function directCheckout(req, res) {
     }
 
     const rate = await currentRate(connection);
-    const resaleBranchId = req.body.resell_to_company
-      ? await resolveResaleBranchId(req.body.branch_id, connection)
+    const giftBranchId = isGiftRequest(req.body)
+      ? await resolveGiftBranchId(req.body.branch_id, connection)
       : null;
     const subtotal = money(
       checkoutItems.reduce(
@@ -556,8 +557,8 @@ export async function directCheckout(req, res) {
         total_eur: total,
         exchange_rate_eur_to_aoa: rate,
         total_aoa: toAoa(total, rate),
-        resell_to_company: Boolean(req.body.resell_to_company),
-        customer_notes: req.body.resell_to_company
+        is_gift: isGiftRequest(req.body),
+        customer_notes: isGiftRequest(req.body)
           ? "Client requested a gift to be prepared at the counter."
           : req.body.customer_notes || null,
       },
@@ -588,8 +589,8 @@ export async function directCheckout(req, res) {
           quantity: item.quantity,
           unit_price_eur: item.unitPrice,
           line_total_eur: lineTotal,
-          resell_to_company:
-            item.itemType === "purchase" && Boolean(req.body.resell_to_company),
+          is_gift:
+            item.itemType === "purchase" && isGiftRequest(req.body),
           rental_start_date: item.rentalStartDate,
           rental_end_date: item.rentalEndDate,
           rental_days: item.itemType === "rental" ? item.rentalDays : null,
@@ -603,21 +604,21 @@ export async function directCheckout(req, res) {
         connection,
       );
 
-      if (req.body.resell_to_company && item.itemType === "purchase") {
+      if (isGiftRequest(req.body) && item.itemType === "purchase") {
         if (!req.body.beneficiary_name) {
           throw Object.assign(new Error("Beneficiary is required for a gift"), {
             status: 422,
           });
         }
 
-        await Order.createCompanyResale(
+        await Order.createGift(
           {
             order_item_id: orderItemResult.insertId,
             user_id: req.user.id,
-            branch_id: resaleBranchId,
+            branch_id: giftBranchId,
             amount_eur: lineTotal,
             exchange_rate_eur_to_aoa: rate,
-            payout_amount_aoa: toAoa(lineTotal, rate),
+            value_aoa: toAoa(lineTotal, rate),
             beneficiary_name: req.body.beneficiary_name,
             beneficiary_phone: req.body.beneficiary_phone || null,
           },
@@ -655,7 +656,7 @@ export async function listOrders(req, res) {
     user: req.user,
     query: req.query,
   });
-  return ok(res, result.rows, "ok", result.meta);
+  return ok(res, result.rows.map(orderWithGiftAliases), "ok", result.meta);
 }
 
 export async function getOrder(req, res) {
@@ -672,7 +673,7 @@ export async function getOrder(req, res) {
   ]);
 
   const invoice = req.user.role === "user" ? await issuedInvoice(order.id, req.user.id) : null;
-  return ok(res, { ...order, items, payments, history, invoice_number: invoice?.document_number ?? null });
+  return ok(res, { ...orderWithGiftAliases(order), items: items.map(orderWithGiftAliases), payments, history, invoice_number: invoice?.document_number ?? null });
 }
 
 export async function cancelPendingOrderPayment(req, res) {
@@ -873,7 +874,7 @@ export async function updateOrderAdmin(req, res) {
   });
 
   const updated = await Order.findOrderById(req.params.id, req.user);
-  return ok(res, updated, "Order updated");
+  return ok(res, orderWithGiftAliases(updated), "Order updated");
 }
 
 export async function returnOrderItem(req, res) {

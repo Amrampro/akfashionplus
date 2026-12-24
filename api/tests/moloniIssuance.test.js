@@ -201,7 +201,7 @@ test("legacy approval cannot turn a deposit, advance, gift or voucher into an or
   const args={mode:"issue",billing:{country:"PT",customerId:8},
     rules:{"payments.gift_card":"2","PT.deposit":"exempt:M99","PT.rental":"vat:1"}};
   await assert.rejects(preparePT({...args,paid:[{method:"gift_card",amount:23},{method:"stripe",amount:100}]}),/operationsReview/);
-  await assert.rejects(preparePT({...args,order:{resell_to_company:1},items:[{resell_to_company:1,total:123}]}),/operationsReview/);
+  await assert.rejects(preparePT({...args,order:{is_gift:1},items:[{is_gift:1,total:123}]}),/operationsReview/);
   const rental={item_type:"rental",rental_status:"reserved",qty:1,rental_days:1,duration:1,
     rental_price_per_day_eur:100,price:100,total:123,rental_deposit_eur:23,startDate:"2027-01-03",endDate:"2027-01-04"};
   for(const mode of ["issue","draft"])

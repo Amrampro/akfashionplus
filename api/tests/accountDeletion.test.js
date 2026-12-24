@@ -43,7 +43,7 @@ test("account deletion removes personal data and invalidates access while retain
   assert.match(anonymization.sql, /status = 'inactive'/);
   assert.match(anonymization.sql, /avatar_url = NULL/);
   assert.equal(anonymization.params.password.length, 128);
-  assert.ok(!fixture.calls.some(({ sql }) => /^DELETE FROM (orders|payments|company_resales)\b/.test(sql)));
+  assert.ok(!fixture.calls.some(({ sql }) => /^DELETE FROM (orders|payments|order_gifts)\b/.test(sql)));
 });
 
 test("a database error prevents the transaction from committing", async () => {

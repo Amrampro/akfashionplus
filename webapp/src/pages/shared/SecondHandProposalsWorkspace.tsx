@@ -13,6 +13,8 @@ import {
   type SecondHandHandoverMethod,
   type SecondHandProposal,
 } from "../../services/secondHandProposal.service";
+import { useLanguage } from "../../hooks/useLanguage";
+import { downloadReceipt } from "../../utils/receipts";
 import { absoluteImageUrl } from "../../utils/images";
 
 type Props = {
@@ -50,6 +52,7 @@ function numberValue(value: number | string | null | undefined) {
 }
 
 export default function SecondHandProposalsWorkspace({ variant }: Props) {
+  const { t } = useLanguage();
   const isCashier = variant === "cashier";
   const heroClass = isCashier ? "cashier-hero" : "admin-hero";
   const kpisClass = isCashier ? "cashier-kpis" : "admin-product-kpis";
@@ -347,6 +350,16 @@ export default function SecondHandProposalsWorkspace({ variant }: Props) {
                     <button onClick={() => void openDetail(proposal.id)} type="button">
                       Ouvrir
                     </button>
+                    {!isCashier && ["paid", "completed"].includes(proposal.status) &&
+                      proposal.paid_at && numberValue(proposal.final_price_eur) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void downloadReceipt("second_hand", proposal.id)
+                          .catch((e: Error) => setError(e.message))}
+                      >
+                        {t["secondHand.purchaseRecord"]}
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}

@@ -127,7 +127,20 @@ test("opening stock integration", { skip: !port }, async (t) => {
   const ref = "(id BIGINT UNSIGNED PRIMARY KEY)";
   await pool.query(`
     CREATE TABLE users ${ref}; INSERT INTO users VALUES (1);
-    CREATE TABLE order_items ${ref};
+    CREATE TABLE branches (id BIGINT UNSIGNED PRIMARY KEY, name TEXT);
+    INSERT INTO branches VALUES (2, 'Luanda');
+    CREATE TABLE orders(id BIGINT UNSIGNED PRIMARY KEY,status TEXT,resell_to_company BOOLEAN NOT NULL DEFAULT FALSE);
+    INSERT INTO orders VALUES (12,'confirmed',TRUE);
+    CREATE TABLE order_items(id BIGINT UNSIGNED PRIMARY KEY,order_id BIGINT UNSIGNED,resell_to_company BOOLEAN NOT NULL DEFAULT FALSE);
+    INSERT INTO order_items VALUES (21,12,TRUE),(22,12,TRUE);
+    CREATE TABLE company_resales(id BIGINT UNSIGNED PRIMARY KEY,order_item_id BIGINT UNSIGNED,user_id INT,
+      branch_id INT,beneficiary_name TEXT,beneficiary_phone TEXT,amount_eur INT,exchange_rate_eur_to_aoa INT,
+      payout_amount_aoa INT,status TEXT,cashier_id INT,notes TEXT,requested_at DATETIME,approved_at DATETIME,
+      approved_by INT,created_at DATETIME,paid_at DATETIME,updated_at DATETIME);
+    INSERT INTO company_resales (id,order_item_id,user_id,branch_id,payout_amount_aoa,status,paid_at,updated_at)
+      VALUES (8,21,1,2,5200,'ready_for_payout',NULL,'2026-01-03'),
+             (9,22,1,2,6000,'paid','2026-01-02','2026-01-03');
+    CREATE VIEW v_company_resale_liability AS SELECT payout_amount_aoa FROM company_resales;
     CREATE TABLE products (id INT PRIMARY KEY, name_fr TEXT, name_pt TEXT, name_en TEXT,
       sku TEXT, status TEXT, sale_enabled INT, condition_type TEXT);
     CREATE TABLE product_variants (id BIGINT UNSIGNED PRIMARY KEY,product_id INT,
@@ -138,7 +151,8 @@ test("opening stock integration", { skip: !port }, async (t) => {
       PRIMARY KEY (id,product_variant_id));
     CREATE TABLE purchase_invoices ${ref};
     CREATE TABLE expenses ${ref}; CREATE TABLE stock_adjustments ${ref};
-    CREATE TABLE inventory_movements ${ref};
+    CREATE TABLE inventory_movements(id BIGINT UNSIGNED PRIMARY KEY, movement_type ENUM('sale','company_resale','adjustment') NOT NULL);
+    INSERT INTO inventory_movements VALUES (30,'company_resale'),(31,'sale'),(32,'adjustment');
     CREATE TABLE audit_logs (user_id INT, action TEXT, entity_type TEXT, entity_id INT,
         old_data TEXT,new_data TEXT,ip_address TEXT);
     CREATE TABLE schema_migrations (version VARCHAR(50) PRIMARY KEY);
@@ -165,14 +179,14 @@ test("opening stock integration", { skip: !port }, async (t) => {
       },
     });
   await t.test(
-    "deployment refuses missing baseline, backs up, applies 015 through 020 and skips replay",
+    "deployment refuses missing baseline, backs up, applies 015 through 021 and skips replay",
     async () => {
       assert.throws(migration, /Missing commercial_014/);
       await pool.query(
         "INSERT INTO schema_migrations VALUES ('commercial_014')",
       );
-      assert.match(migration(), /Backup:.*\s+Applied: commercial_015\s+Applied: commercial_016\s+Applied: commercial_017\s+Applied: commercial_018\s+Applied: commercial_019\s+Applied: commercial_020/);
-      assert.match(migration(), /Already applied: commercial_020/);
+      assert.match(migration(), /Backup:.*\s+Applied: commercial_015\s+Applied: commercial_016\s+Applied: commercial_017\s+Applied: commercial_018\s+Applied: commercial_019\s+Applied: commercial_020\s+Applied: commercial_021/);
+      assert.match(migration(), /Already applied: commercial_021/);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_rental_entries"))[0], []);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_operation_drafts"))[0], []);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_saft_deliveries"))[0], []);
@@ -180,6 +194,22 @@ test("opening stock integration", { skip: !port }, async (t) => {
       assert.deepEqual((await pool.query("SELECT * FROM moloni_product_queue"))[0], []);
     },
   );
+  await t.test("gift migration preserves order flags, history, timestamps and inventory", async () => {
+    const [rows] = await pool.query(`
+      SELECT o.is_gift, i.is_gift itemGift, g.id, g.status, CAST(g.value_aoa AS UNSIGNED) amount,
+             DATE_FORMAT(g.processed_at,'%Y-%m-%d') processed, DATE_FORMAT(g.updated_at,'%Y-%m-%d') updated
+      FROM order_gifts g JOIN order_items i ON i.id=g.order_item_id JOIN orders o ON o.id=i.order_id ORDER BY g.id`);
+    assert.deepEqual(rows.map(r => Object.values(r)), [
+      [1,1,8,"ready_for_pickup",5200,null,"2026-01-03"],
+      [1,1,9,"processed",6000,"2026-01-02","2026-01-03"],
+    ]);
+    const [[pending]] = await pool.query("SELECT * FROM v_pending_order_gifts");
+    assert.equal(Number(pending.total_aoa),5200);
+    const [movements] = await pool.query("SELECT movement_type FROM inventory_movements ORDER BY id");
+    assert.deepEqual(movements.map(m => m.movement_type),["order_gift","sale","adjustment"]);
+    const [[stock]] = await pool.query("SELECT stock_quantity, reserved_quantity FROM product_variants WHERE id=1");
+    assert.deepEqual([stock.stock_quantity,stock.reserved_quantity],[12,1]);
+  });
   const submit = (data) =>
     submitEvidence(1, { ...input, ...data }, file, actor);
   const issues = async (id = 1) =>
@@ -286,7 +316,7 @@ test("opening stock integration", { skip: !port }, async (t) => {
       );
       assert.equal(
         (await pool.query("SELECT * FROM inventory_movements"))[0].length,
-        0,
+        3,
       );
       assert.equal(
         (
@@ -304,7 +334,7 @@ test("opening stock integration", { skip: !port }, async (t) => {
     async () => {
       await pool.query(`
         ALTER TABLE order_items ADD product_variant_id INT, ADD quantity INT, ADD item_type TEXT, ADD condition_type TEXT;
-        INSERT INTO order_items VALUES (1,1,2,'purchase','second_hand');
+        INSERT INTO order_items VALUES (1,NULL,FALSE,1,2,'purchase','second_hand');
         ${table("sale_cost_allocations")}
         INSERT INTO sale_cost_allocations (order_item_id,lot_id,quantity,unit_cost_eur) VALUES (1,1,2,10.1234);
       `);
@@ -387,7 +417,7 @@ test("opening stock integration", { skip: !port }, async (t) => {
       );
       assert.deepEqual(await issues(), []);
       await pool.query(`
-      INSERT INTO inventory_movements VALUES (1);
+      INSERT INTO inventory_movements VALUES (1,'sale');
       INSERT INTO stock_adjustments VALUES (1);
       INSERT INTO stock_lots(id,product_variant_id,source,received_at,initial_quantity,remaining_quantity,adjustment_id,movement_id)
         VALUES(3,1,'adjustment','2020-03-01',1,1,1,1);

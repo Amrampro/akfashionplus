@@ -33,7 +33,7 @@ export function createTextPdf({ title, lines, status, language = "pt" }) {
       const line = String(raw || "").replace(/\u202f|\u00a0/g, " ");
       if (!line) { y += 12; continue; }
       const section = [t("items"), t("payments")].includes(line);
-      const total = [t("total"), t("rentalTotal"), t("eurValue"), t("payout")].some((label) => line.startsWith(label + ":"));
+      const total = [t("total"), t("rentalTotal"), t("eurValue"), t("giftValue")].some((label) => line.startsWith(label + ":"));
       doc.font(section || total ? "Helvetica-Bold" : "Helvetica").fontSize(section ? 12 : 10);
       const height = doc.heightOfString(line, { width: 485, lineGap: 3 }) + 20;
       if (y + height > 760) { doc.addPage(); header(); }

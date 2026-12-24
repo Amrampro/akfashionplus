@@ -296,8 +296,8 @@ export async function transitionStock(
   }
   if (cancel && !itemId) {
     await connection.execute(
-      `UPDATE company_resales cr JOIN order_items i ON i.id = cr.order_item_id
-       SET cr.status = 'cancelled' WHERE i.order_id = ? AND cr.status NOT IN ('paid','rejected','cancelled')`,
+      `UPDATE order_gifts cr JOIN order_items i ON i.id = cr.order_item_id
+       SET cr.status = 'cancelled' WHERE i.order_id = ? AND cr.status NOT IN ('processed','rejected','cancelled')`,
       [order.id],
     );
   }

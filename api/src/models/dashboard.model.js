@@ -109,7 +109,7 @@ export async function getAdminDashboard(filters = {}) {
     productRows,
     activeRentals,
     giftCardRows,
-    resaleRows,
+    giftRows,
     revenueSeries,
     orderStatuses,
     salesVsRentals,
@@ -125,8 +125,8 @@ export async function getAdminDashboard(filters = {}) {
     customerGrowth,
     giftCardSummary,
     giftCardsByType,
-    resaleSummary,
-    resalesByBranch,
+    giftSummary,
+    giftsByBranch,
     paymentSummary,
     paymentsByMethod,
     paymentSeries,
@@ -179,10 +179,10 @@ export async function getAdminDashboard(filters = {}) {
     query("SELECT * FROM v_gift_card_liability"),
     query(
       `SELECT
-        COUNT(*) AS pending_resales,
-        COALESCE(SUM(payout_amount_aoa), 0) AS pending_payout_aoa
-       FROM company_resales
-       WHERE status IN ('approved', 'ready_for_payout')
+        COUNT(*) AS pending_gifts,
+        COALESCE(SUM(value_aoa), 0) AS pending_gift_value_aoa
+       FROM order_gifts
+       WHERE status IN ('approved', 'ready_for_pickup')
          AND (:branch_id IS NULL OR branch_id = :branch_id)`,
       params,
     ),
@@ -373,12 +373,12 @@ export async function getAdminDashboard(filters = {}) {
     ),
     query(
       `SELECT
-        COUNT(*) AS total_resales,
-        SUM(CASE WHEN status IN ('approved', 'ready_for_payout') THEN 1 ELSE 0 END) AS pending_payouts,
-        SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END) AS paid_resales,
+        COUNT(*) AS total_gifts,
+        SUM(CASE WHEN status IN ('approved', 'ready_for_pickup') THEN 1 ELSE 0 END) AS pending_collections,
+        SUM(CASE WHEN status = 'processed' THEN 1 ELSE 0 END) AS processed_gifts,
         COALESCE(SUM(amount_eur), 0) AS amount_eur,
-        COALESCE(SUM(payout_amount_aoa), 0) AS payout_aoa
-       FROM company_resales
+        COALESCE(SUM(value_aoa), 0) AS gift_value_aoa
+       FROM order_gifts
        WHERE created_at ${scope.periodClause}
          AND (:branch_id IS NULL OR branch_id = :branch_id)`,
       params,
@@ -387,12 +387,12 @@ export async function getAdminDashboard(filters = {}) {
       `SELECT
         b.name AS branch_name,
         COUNT(cr.id) AS operations,
-        COALESCE(SUM(cr.payout_amount_aoa), 0) AS payout_aoa
+        COALESCE(SUM(cr.value_aoa), 0) AS gift_value_aoa
        FROM branches b
-       LEFT JOIN company_resales cr ON cr.branch_id = b.id
+       LEFT JOIN order_gifts cr ON cr.branch_id = b.id
          AND cr.created_at ${scope.periodClause}
        GROUP BY b.id, b.name
-       ORDER BY payout_aoa DESC`,
+       ORDER BY gift_value_aoa DESC`,
       params,
     ),
     query(
@@ -523,7 +523,7 @@ export async function getAdminDashboard(filters = {}) {
   const previous = previousRows[0] || {};
   const products = productRows[0] || {};
   const giftCards = giftCardRows[0] || {};
-  const resales = resaleRows[0] || {};
+  const gifts = giftRows[0] || {};
 
   return {
     filters: scope.applied,
@@ -543,8 +543,10 @@ export async function getAdminDashboard(filters = {}) {
       active_rentals: activeRentals[0]?.active_rentals || 0,
       active_gift_cards: giftCards.active_cards || 0,
       gift_card_balance_eur: giftCards.total_balance_eur || 0,
-      resale_payout_aoa: resales.pending_payout_aoa || 0,
-      pending_resales: resales.pending_resales || 0,
+      gift_value_aoa: gifts.pending_gift_value_aoa || 0,
+      pending_gifts: gifts.pending_gifts || 0,
+      resale_payout_aoa: gifts.pending_gift_value_aoa || 0,
+      pending_resales: gifts.pending_gifts || 0,
     },
     products,
     revenue_series: revenueSeries,
@@ -572,9 +574,20 @@ export async function getAdminDashboard(filters = {}) {
       summary: giftCardSummary[0] || {},
       by_type: giftCardsByType,
     },
+    gifts: {
+      summary: giftSummary[0] || {},
+      by_branch: giftsByBranch,
+    },
+    // Compatibility for dashboards already installed.
     resales: {
-      summary: resaleSummary[0] || {},
-      by_branch: resalesByBranch,
+      summary: {
+        ...giftSummary[0],
+        total_resales: giftSummary[0]?.total_gifts,
+        paid_resales: giftSummary[0]?.processed_gifts,
+        pending_payouts: giftSummary[0]?.pending_collections,
+        payout_aoa: giftSummary[0]?.gift_value_aoa,
+      },
+      by_branch: giftsByBranch.map(row => ({ ...row, payout_aoa: row.gift_value_aoa })),
     },
     payments: {
       summary: paymentSummary[0] || {},
@@ -633,7 +646,7 @@ export async function getAdminDashboard(filters = {}) {
 }
 
 export async function getCashierDashboard(branchId) {
-  const [pickups, payouts, rentals] = await Promise.all([
+  const [pickups, collections, rentals] = await Promise.all([
     query(
       `SELECT COUNT(*) pending_pickups
        FROM orders
@@ -644,11 +657,11 @@ export async function getCashierDashboard(branchId) {
       { branch_id: branchId || null },
     ),
     query(
-      `SELECT COUNT(*) pending_payouts,
-        COALESCE(SUM(payout_amount_aoa), 0) payout_aoa
-       FROM company_resales
+      `SELECT COUNT(*) pending_collections,
+        COALESCE(SUM(value_aoa), 0) gift_value_aoa
+       FROM order_gifts
        WHERE (:branch_id IS NULL OR branch_id = :branch_id)
-         AND status IN ('approved', 'ready_for_payout')`,
+         AND status IN ('approved', 'ready_for_pickup')`,
       { branch_id: branchId || null },
     ),
     query(
@@ -660,7 +673,11 @@ export async function getCashierDashboard(branchId) {
     ),
   ]);
 
-  return { ...pickups[0], ...payouts[0], ...rentals[0] };
+  return {
+    ...pickups[0], ...collections[0], ...rentals[0],
+    pending_payouts: collections[0].pending_collections,
+    payout_aoa: collections[0].gift_value_aoa,
+  };
 }
 
 export async function listPendingPickups(branchId, search = null) {

@@ -20,7 +20,7 @@ type Entry = {
   invoice?: string;
   creditId?: number;
   state?: string;
-  payout?: number;
+  giftValue?: number;
   deposit?: number;
   quantity?: number;
   days?: number;
@@ -224,8 +224,8 @@ export default function MoloniSpecialPanel({
                   {t["moloni.fiscal.deposit"]} : {money.format(row.deposit)}
                 </small>
               )}
-              {row.payout != null && (
-                <small>{row.payout.toLocaleString(locale)} AOA</small>
+              {row.giftValue != null && (
+                <small>{row.giftValue.toLocaleString(locale)} AOA</small>
               )}
             </div>
             {available && (

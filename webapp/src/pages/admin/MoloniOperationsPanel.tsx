@@ -72,6 +72,7 @@ export type Review = {
   destination?: string;
 };
 type Item = Line & {
+  gift: boolean;
   id: number;
   name: string;
   deposit: number;
@@ -149,6 +150,7 @@ export function TaxReview({
   const [failure, setFailure] = useState("");
   const [busy, setBusy] = useState(false);
   const current = previous;
+  const [treatment, setTreatment] = useState(subject === "voucher" ? previous?.treatment ?? "VFM" : "");
   function toggle(value: boolean) {
     setLocked(value);
     setOpen(value);
@@ -168,6 +170,7 @@ export function TaxReview({
         version: current?.id ?? 0,
         revision: draft.revision,
         destination: country,
+        exportConfirmed: body.exportConfirmed === "on",
       });
       toggle(false);
       refresh();
@@ -213,7 +216,7 @@ export function TaxReview({
           <div className="moloni-fields">
             <label>
               {label("treatment")}
-              <select required disabled={busy} name="treatment" defaultValue="">
+              <select required disabled={busy} name="treatment" value={treatment} onChange={(e) => setTreatment(e.target.value)}>
                 <option value="">{t["moloni.fiscal.unset"]}</option>
                 {subject === "voucher"
                   ? choices.map((k) => (
@@ -247,11 +250,16 @@ export function TaxReview({
                 name="reason"
                 required
                 minLength={3}
-                maxLength={500}
+                maxLength={treatment === "M05" ? 470 : 500}
                 disabled={busy}
               />
             </label>
           </div>
+          {treatment === "M05" && (
+            <label>
+              <input type="checkbox" required disabled={busy} name="exportConfirmed" /> {label("exportConfirmed")}
+            </label>
+          )}
           <p>{label(subject === "voucher" ? "vfm" : "conditions")}</p>
           {failure && (
             <p role="alert">{t[failure] || t["moloni.unavailable"]}</p>
@@ -822,7 +830,7 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
                   <div key={item.id}>
                     <div className="op-row">
                       <b>
-                        {label(item.kind)} · {item.name}
+                        {item.gift && label("gift") + " · "}{label(item.kind)} · {item.name}
                         {item.category && " · " + item.category}
                       </b>
                       <span>{money(item.gross)}</span>

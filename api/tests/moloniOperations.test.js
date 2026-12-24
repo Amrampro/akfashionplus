@@ -86,7 +86,12 @@ test("geography only narrows proposals: no automatic export, EU exemption or M13
   assert.ok(line.choices.includes("M05"));
   assert.equal(line.vat, null);
   assert.equal(line.review, undefined);
-  assert.ok(!eligibleReason("M05", sale, { ...ao, fulfillment: "pickup" }));
+  assert.ok(eligibleReason("M05", sale, { ...ao, fulfillment: "pickup" }));
+  assert.ok(!eligibleReason("M05", sale, { country: "US", fulfillment: "pickup" }));
+  const present = prepareOperation({ ...ao, fulfillment: "pickup" }, [{ ...sale, gift: 1 }], []).rows[0];
+  assert.equal(present.kind, "sale");
+  assert.equal(present.gift, true);
+  assert.ok(present.choices.includes("M05"));
   assert.ok(!eligibleReason("M05", { ...sale, type: "rental" }, ao));
   assert.ok(!eligibleReason("M05", sale, eu));
   assert.ok(!eligibleReason("M16", sale, eu));
@@ -325,11 +330,14 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
       paid_at DATETIME,shipping_total_eur DECIMAL(12,2),discount_total_eur INT,refunded_total_eur INT,paid_total_eur INT,total_eur INT);
     INSERT INTO orders VALUES (1,'PT1','paid','paid','delivery',NULL,'PT','1000-001','2027-01-02',0,0,0,323,323),
       (2,'AO2','paid','paid','delivery',NULL,'AO',NULL,'2027-01-02',0,0,0,123,123);
+    ALTER TABLE orders ADD is_gift BOOLEAN DEFAULT FALSE;
     CREATE TABLE branches(id INT,postal_code TEXT,country_code CHAR(2));
+    CREATE TABLE order_gifts(order_item_id INT PRIMARY KEY,branch_id INT);
+    INSERT INTO branches VALUES (11,NULL,'AO');
     CREATE TABLE order_billing(order_id INT,vat TEXT);
     CREATE TABLE moloni_order_invoices(company_id INT,order_id INT,phase TEXT);
     CREATE TABLE order_items(id BIGINT UNSIGNED PRIMARY KEY,order_id INT,product_id INT,product_name TEXT,
-      item_type TEXT,condition_type TEXT,resell_to_company INT,line_total_eur INT,rental_deposit_eur INT,
+      item_type TEXT,condition_type TEXT,is_gift INT,line_total_eur INT,rental_deposit_eur INT,
       rental_status TEXT,rental_days INT,rental_start_date DATE,rental_end_date DATE,
       rental_price_per_day_eur INT,quantity INT,rental_picked_up_at DATETIME);
     INSERT INTO order_items VALUES (1,1,1,'Rental','rental','new',0,323,200,'returned',1,'2027-01-03','2027-01-04',123,1,'2027-01-03'),
@@ -439,6 +447,24 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
       assert.deepEqual([b.finalVat, b.final, b.open], [1150, 6150, 0]);
     },
   );
+  await t.test("gift destination is the actual counter, never inferred from payment or checkout defaults", async () => {
+    await pool.query(`
+      UPDATE orders SET is_gift=1, shipping_country_code='PT' WHERE id=2;
+      UPDATE order_items SET is_gift=1 WHERE id=2;
+      INSERT INTO order_gifts VALUES (2,11)`);
+    const readGift = async () => (await listOperations(1,1,"AO2")).items[0];
+    const gift = await readGift();
+    assert.equal(gift.country, "AO");
+    assert.equal(gift.rows[0].kind, "sale");
+    assert.equal(gift.rows[0].gift, true);
+    assert.ok(gift.rows[0].choices.includes("M05"));
+    assert.equal(gift.review, true);
+    await pool.query("DELETE FROM order_gifts WHERE order_item_id=2");
+    const unknown = await readGift();
+    assert.equal(unknown.market, "unknown");
+    assert.deepEqual(unknown.rows[0].choices, []);
+    await pool.query("UPDATE orders SET is_gift=0,shipping_country_code='AO' WHERE id=2; UPDATE order_items SET is_gift=0 WHERE id=2");
+  });
   await t.test(
     "proposals check actual country and evidence, link redemptions, and expire on revision change",
     async () => {
@@ -449,6 +475,7 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
           treatment: "M05",
           destination: "AO",
           reason: "test export",
+          exportConfirmed: true,
           evidence: "Doc 1",
           revision: 2,
           version: 0,
@@ -461,6 +488,7 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
         { treatment: "M13" },
         { treatment: "M16" },
         { evidence: "  " },
+        { exportConfirmed: false },
         { revision: 3 },
         { subject: "voucher", target: 1 },
       ]) {

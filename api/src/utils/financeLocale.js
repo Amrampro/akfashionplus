@@ -233,7 +233,7 @@ const labels = {
     "Devolução de aluguer",
     "Rental return",
   ],
-  "activity.company_resale": [
+  "activity.order_gift": [
     "Cadeau offert",
     "Presente oferecido",
     "Gift given",

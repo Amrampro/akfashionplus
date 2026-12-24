@@ -43,6 +43,10 @@ export async function proposeTreatment(companyId, actor, data) {
     typeof treatment !== "string"
   )
     return false;
+  // Destination alone does not establish an export from Portugal.
+  const exportPrefix = treatment === "M05" ? "PT · exportação comprovada: " : "";
+  if (exportPrefix && (data.exportConfirmed !== true || exportPrefix.length + reason.length > 500))
+    return false;
   async function record(c) {
     const [[settings]] = await c.execute(
       "SELECT revision FROM moloni_fiscal_settings WHERE company_id=? FOR UPDATE",
@@ -56,9 +60,9 @@ export async function proposeTreatment(companyId, actor, data) {
     let destination = null;
     if (subject === "item") {
       const [[item]] = await c.execute(
-        `SELECT i.id,i.item_type AS type,i.condition_type AS \`condition\`,i.resell_to_company AS gift,
-          ${country} AS country,o.fulfillment_type AS fulfillment,${billing} AS vatProvided
-        FROM order_items i JOIN orders o ON o.id=i.order_id LEFT JOIN branches b ON b.id=o.branch_id
+        `SELECT i.id,i.item_type AS type,i.condition_type AS \`condition\`,i.is_gift AS gift,
+          ${country} AS country,${fulfillment} AS fulfillment,${billing} AS vatProvided
+        FROM order_items i JOIN orders o ON o.id=i.order_id ${reviewBranch}
         WHERE i.id=? AND o.payment_status='paid' AND o.status<>'cancelled'
           AND NOT EXISTS (SELECT 1 FROM moloni_order_invoices j WHERE j.order_id=o.id
             AND j.company_id=? AND j.phase<>'pending') FOR UPDATE`,
@@ -96,14 +100,14 @@ export async function proposeTreatment(companyId, actor, data) {
         treatment,
         destination,
         evidence.trim(),
-        reason.trim(),
+        exportPrefix + reason.trim(),
         actor,
       ],
     );
     return {
       id: result.insertId,
       treatment,
-      reason: reason.trim(),
+      reason: exportPrefix + reason.trim(),
       evidence: evidence.trim(),
       destination,
       revision,
@@ -126,10 +130,17 @@ export async function proposeTreatment(companyId, actor, data) {
 
 const domestic = `((o.fulfillment_type='delivery' AND o.shipping_country_code='PT')
  OR (o.fulfillment_type='pickup' AND b.country_code='PT'))`;
+// A gift can store its pickup branch only on the line. Do not infer a
+// destination if lines are mixed, missing their gift record or disagree.
+const reviewBranch = `LEFT JOIN branches b ON b.id=IF(o.is_gift,
+  (SELECT IF(COUNT(*)=COUNT(g.branch_id) AND COUNT(DISTINCT g.branch_id)=1, MAX(g.branch_id), NULL)
+   FROM order_items gi LEFT JOIN order_gifts g ON g.order_item_id=gi.id WHERE gi.order_id=o.id),
+  o.branch_id)`;
+const fulfillment = "IF(o.is_gift,'pickup',o.fulfillment_type)";
 const zip =
-  "IF(o.fulfillment_type='pickup',b.postal_code,o.shipping_postal_code)";
+  "IF(o.is_gift OR o.fulfillment_type='pickup',b.postal_code,o.shipping_postal_code)";
 const country =
-  "CASE o.fulfillment_type WHEN 'pickup' THEN b.country_code WHEN 'delivery' THEN o.shipping_country_code END";
+  `CASE ${fulfillment} WHEN 'pickup' THEN b.country_code WHEN 'delivery' THEN o.shipping_country_code END`;
 const billing =
   "EXISTS (SELECT 1 FROM order_billing ob WHERE ob.order_id=o.id AND TRIM(ob.vat)<>'')";
 const entriesSql = `SELECT order_item_id AS itemId,kind,amount_cents AS amount,reference,reason,
@@ -139,7 +150,7 @@ export function listOperations(companyId, page, search) {
   return transaction(async (c) => {
     const [orders] = await c.execute(
       `SELECT o.id,o.order_number AS reference,o.status,o.payment_status AS paymentStatus,
-        ${country} AS country,o.fulfillment_type AS fulfillment,${billing} AS vatProvided,
+        ${country} AS country,${fulfillment} AS fulfillment,${billing} AS vatProvided,
         EXISTS (SELECT 1 FROM moloni_order_invoices j WHERE j.order_id=o.id AND j.company_id=? AND j.phase<>'pending') AS started,
         UNIX_TIMESTAMP(o.paid_at)*1000 AS paidAt,${zip} AS postalCode,
         ROUND(o.shipping_total_eur*100) AS shipping,ROUND(o.discount_total_eur*100) AS discount,
@@ -147,7 +158,7 @@ export function listOperations(companyId, page, search) {
         ROUND(o.total_eur*100) AS total,COALESCE((SELECT ROUND(SUM(p.amount_eur)*100)
           FROM payments p WHERE p.order_id=o.id AND p.purpose='order'
           AND p.method='gift_card' AND p.status='succeeded'),0) AS giftCard
-       FROM orders o LEFT JOIN branches b ON b.id=o.branch_id
+       FROM orders o ${reviewBranch}
        WHERE o.payment_status IN ('paid','partially_refunded','refunded')
        ${search ? "AND LOCATE(?,o.order_number)>0" : ""}
        ORDER BY o.id DESC LIMIT 11 OFFSET ${(page - 1) * 10}`,
@@ -194,7 +205,7 @@ export function listOperations(companyId, page, search) {
       `SELECT id,order_id AS orderId,product_name AS name,item_type AS type,condition_type AS \`condition\`,
          (SELECT c.name_pt FROM products p JOIN categories c ON c.id=p.category_id WHERE p.id=i.product_id) AS category,
          (SELECT p.category_id FROM products p WHERE p.id=i.product_id) AS categoryId,
-         resell_to_company AS gift, ROUND(line_total_eur*100) AS total,
+         i.is_gift AS gift, ROUND(line_total_eur*100) AS total,
          ROUND(rental_deposit_eur*100) AS deposit, rental_status AS status,
          rental_days AS days, DATEDIFF(rental_end_date,rental_start_date) AS duration,
          ROUND(rental_price_per_day_eur*100) AS daily,quantity AS qty,
