@@ -122,6 +122,8 @@ async function productData(connection, companyId, row, input, signal, automatic,
   if (item === "second_hand" && (catalog?.zone !== "PT" || rule !== "exempt:M13"))
     return error("sync.pricing");
   const vat = catalog?.vat.find((t) => "vat:" + t.id === rule);
+  if (item !== "second_hand" && (catalog?.zone !== "PT" || vat?.value !== 23))
+    return error("sync.pricing");
   const exempt = catalog?.exemptions.find((t) => "exempt:" + t.code === rule);
   const price = row.sale_enabled ? row.salePrice : row.rentalPrice;
   if (

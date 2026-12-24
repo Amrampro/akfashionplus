@@ -1725,6 +1725,9 @@ function CheckoutPage({
   );
   const [shippingCountryCode, setShippingCountryCode] = useState("AO");
   const [resellToCompany, setResellToCompany] = useState(false);
+  const [deliveryZip, setDeliveryZip] = useState("");
+  const portugueseDelivery = shippingCountryCode === "PT" &&
+    fulfillmentType === "delivery" && !resellToCompany;
   const [giftCards, setGiftCards] = useState<CheckoutGiftCard[]>([]);
   const [selectedGiftCardIds, setSelectedGiftCardIds] = useState<number[]>([]);
   const [loadingGiftCards, setLoadingGiftCards] = useState(false);
@@ -1853,6 +1856,10 @@ function CheckoutPage({
 
   async function submitOrder() {
     setError("");
+    if (portugueseDelivery && !/^[1-9]\d{3}-\d{3}$/.test(deliveryZip.trim())) {
+      setError(t["billing.zipError"]);
+      return;
+    }
     if (billingPending) {
       setError(t["billing.pending"]);
       return;
@@ -1922,6 +1929,7 @@ function CheckoutPage({
           gift_card_ids: payableGiftCardIds,
           shipping_address_line_1: address,
           shipping_country_code: shippingCountryCode,
+          shipping_postal_code: portugueseDelivery ? deliveryZip.trim() : null,
           shipping_name: beneficiaryName,
           shipping_phone: beneficiaryPhone,
         }),
@@ -2076,6 +2084,14 @@ function CheckoutPage({
             ) : null}
           </select>
           </label>
+          {portugueseDelivery && (
+            <label>
+              {t["billing.zip_code"]}
+              <input autoComplete="shipping postal-code" placeholder="0000-000"
+                required value={deliveryZip} maxLength={8}
+                onChange={event => setDeliveryZip(event.target.value)} />
+            </label>
+          )}
         </div>
         {localStorage.getItem("ak_auth_token") && (
           <BillingForm disabled={submitting} onPending={setBillingPending} />

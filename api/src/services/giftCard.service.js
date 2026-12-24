@@ -8,6 +8,8 @@ export function availableGiftCardBalance(card) {
 export function canUseGiftCard(card, amountEur) {
   return (
     card.status === "active" &&
+    !card.expired &&
+    (card.expires_at == null || new Date(card.expires_at).getTime() > Date.now()) &&
     availableGiftCardBalance(card) >= Number(amountEur || 0)
   );
 }

@@ -122,3 +122,10 @@ jobs:
           asset=$(grep -oE '/assets/index-[a-zA-Z0-9_-]+\.js' api/dist/index.html | head -1)
           test -n "$asset"
           curl --retry 4 --retry-all-errors --retry-delay 3 --max-time 20 -fsS "https://akfashionplus.com/?deploy=$GITHUB_SHA" | grep -Fq "$asset"
+
+      - name: Comparer les codes Moloni ON en lecture seule
+        if: contains(github.event.head_commit.message, '[check-moloni-catalog]')
+        run: |
+          ssh -i ~/.ssh/github_akfashionplus \
+            "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}" \
+            "export PATH=/var/www/vhosts/akfashionplus.com/.nodenv/bin:/var/www/vhosts/akfashionplus.com/.nodenv/shims:\$PATH && export NODENV_VERSION=24 && cd ${{ secrets.SERVER_PATH }} && node scripts/check-moloni.mjs --tax-codes"

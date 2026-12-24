@@ -1,6 +1,7 @@
 import { useContext, useState, type ComponentProps } from "react";
 import {
   CircleCheck,
+  Calculator,
   CircleX,
   FileDown,
   FileText,
@@ -23,6 +24,7 @@ import MoloniEntitiesPanel from "./MoloniEntitiesPanel";
 import MoloniPurchasesPanel from "./MoloniPurchasesPanel";
 import MoloniSpecialPanel from "./MoloniSpecialPanel";
 import MoloniSaftPanel from "./MoloniSaftPanel";
+import MoloniOperationsPanel from "./MoloniOperationsPanel";
 
 type Connection = {
   companyId: number | null;
@@ -44,7 +46,7 @@ export default function MoloniPage(
   const [busy, setBusy] = useState<"toggle" | "test" | null>(null);
   const [feedback, setFeedback] = useState("");
   const [tab, selectTab] = useState<
-    "connection" | "fiscal" | "entities" | "invoices" | "purchases" | "special" | "saft"
+    "connection" | "fiscal" | "entities" | "invoices" | "purchases" | "special" | "saft" | "operations"
   >("invoices");
   const [target, setTarget] = useState<number>();
   function setTab(next: typeof tab, id?: number) {
@@ -149,8 +151,15 @@ export default function MoloniPage(
             <FileMinus2 size={16} aria-hidden />
             {t["moloni.special.title"]}
           </button>
+          <button type="button" aria-pressed={tab === "operations"}
+            disabled={!!busy || !data || locked} onClick={() => setTab("operations")}>
+            <Calculator size={16} aria-hidden />
+            {t["moloni.ops.title"]}
+          </button>
         </div>
-        {tab === "saft" && data ? (
+        {tab === "operations" && data ? (
+          <MoloniOperationsPanel companyId={data.companyId} setLocked={setLocked} />
+        ) : tab === "saft" && data ? (
           <MoloniSaftPanel
             companyId={data.companyId}
             ready={ready && data.enabled}

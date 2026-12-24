@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { db } from "../src/config/database.js";
+import { readOperationRules } from "../src/models/moloniOperations.model.js";
 import { openingReviewChecks } from "../src/models/openingLot.model.js";
 import {
   checkCompany,
@@ -415,6 +416,44 @@ async function checkEntities(companyId) {
   await checkConsumer(companyId);
 }
 
+// Opt-in deployment probe. Only application-defined codes and booleans may
+// reach the CI log. Do not refresh the stored catalogue or the fiscal revision.
+async function checkTaxCodes() {
+  const { companyId, keyStatus } = moloniConfig();
+  if (!check(companyId && keyStatus === "configured" && process.env.DB_NAME && process.env.DB_USER,
+    "Configuration du controle fiscal")) return;
+  const [[marker]] = await db.execute(
+    "SELECT 1 AS ok FROM schema_migrations WHERE version='commercial_020'",
+  );
+  if (!check(marker?.ok, "Migration commercial_020")) return;
+  await db.execute("SELECT kind,amount_cents FROM moloni_rental_entries LIMIT 0");
+  await db.execute("SELECT subject,treatment FROM moloni_tax_reviews LIMIT 0");
+  const saved = await readOperationRules(companyId);
+  const before = await invoicePolicy(companyId);
+  console.log("[AKF-DB] commercial_020 et lecture des regles OK");
+  const remote = await readMoloniFiscalData();
+  if (!remote.data || remote.data.companyId !== companyId) {
+    check(false, "Lecture directe Moloni : " + (remote.result || "mismatch"));
+    return;
+  }
+  const catalog = fiscalCatalog(remote.data);
+  if (!check(catalog?.zone === "PT", "Catalogue PT complet")) return;
+  const active = new Set(catalog.exemptions.map((r) => r.code));
+  const codes = saved.reasons.map((r) => r.code);
+  const report = (label, items) => console.log("[AKF-CATALOG]", label, items.join(", ") || "-");
+  report("presents", codes.filter((code) => active.has(code)));
+  report("absents", codes.filter((code) => !active.has(code)));
+  report("ecarts avec le site", saved.reasons.filter((r) => r.available !== active.has(r.code)).map((r) => r.code));
+  console.log("[AKF-CATALOG] TVA 23 % :", catalog.vat.some((t) => t.value === 23));
+  const after = await invoicePolicy(companyId);
+  const unchanged = before.policy.version === after.policy.version &&
+    before.policy.startsAt === after.policy.startsAt &&
+    before.policy.selection === after.policy.selection &&
+    (await fiscalSettings(companyId)).revision === saved.revision;
+  console.log("[AKF-DB] Politique et revision inchangees pendant le controle :", unchanged);
+  check(unchanged, "Stabilite des reglages");
+}
+
 async function inspect() {
   const { companyId, keyStatus } = moloniConfig();
   const { mode, revision } = invoiceConfig();
@@ -437,9 +476,9 @@ async function inspect() {
   if (!validCompany || !key) return;
   if (!check(env.DB_NAME && env.DB_USER, "Base de donnees explicite")) return;
   const [markers] = await db.execute(
-    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015','commercial_016','commercial_017','commercial_018','commercial_019')",
+    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015','commercial_016','commercial_017','commercial_018','commercial_019','commercial_020')",
   );
-  if (!check(markers.length === 6, "Migrations commercial_014 a commercial_019")) return;
+  if (!check(markers.length === 7, "Migrations commercial_014 a commercial_020")) return;
   const { policy, issueApproved } = await invoicePolicy(companyId);
   if (mode === "issue")
     check(policy.serverReady, "Autorisation pour cette entreprise et cette version fiscale");
@@ -624,7 +663,8 @@ async function inspect() {
 }
 
 try {
-  await inspect();
+  if (process.argv.includes("--tax-codes")) await checkTaxCodes();
+  else await inspect();
 } catch {
   check(
     false,

@@ -15,6 +15,7 @@ import {
   acquisition,
   coveredByOpeningReview,
   openingReviewChecks,
+  saleMarginEvidence,
   reviewForLot,
   submitEvidence,
   validateEvidence,
@@ -126,6 +127,7 @@ test("opening stock integration", { skip: !port }, async (t) => {
   const ref = "(id BIGINT UNSIGNED PRIMARY KEY)";
   await pool.query(`
     CREATE TABLE users ${ref}; INSERT INTO users VALUES (1);
+    CREATE TABLE order_items ${ref};
     CREATE TABLE products (id INT PRIMARY KEY, name_fr TEXT, name_pt TEXT, name_en TEXT,
       sku TEXT, status TEXT, sale_enabled INT, condition_type TEXT);
     CREATE TABLE product_variants (id BIGINT UNSIGNED PRIMARY KEY,product_id INT,
@@ -163,14 +165,16 @@ test("opening stock integration", { skip: !port }, async (t) => {
       },
     });
   await t.test(
-    "deployment refuses missing baseline, backs up, applies 015 through 018 and skips replay",
+    "deployment refuses missing baseline, backs up, applies 015 through 020 and skips replay",
     async () => {
       assert.throws(migration, /Missing commercial_014/);
       await pool.query(
         "INSERT INTO schema_migrations VALUES ('commercial_014')",
       );
-      assert.match(migration(), /Backup:.*\s+Applied: commercial_015\s+Applied: commercial_016\s+Applied: commercial_017\s+Applied: commercial_018\s+Applied: commercial_019/);
-      assert.match(migration(), /Already applied: commercial_019/);
+      assert.match(migration(), /Backup:.*\s+Applied: commercial_015\s+Applied: commercial_016\s+Applied: commercial_017\s+Applied: commercial_018\s+Applied: commercial_019\s+Applied: commercial_020/);
+      assert.match(migration(), /Already applied: commercial_020/);
+      assert.deepEqual((await pool.query("SELECT * FROM moloni_rental_entries"))[0], []);
+      assert.deepEqual((await pool.query("SELECT * FROM moloni_operation_drafts"))[0], []);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_saft_deliveries"))[0], []);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_saft_exports"))[0], []);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_product_queue"))[0], []);
@@ -293,6 +297,29 @@ test("opening stock integration", { skip: !port }, async (t) => {
         1,
       );
       await assert.rejects(submit({ document_id }), /lotConflict/);
+    },
+  );
+  await t.test(
+    "M13 requires documented consumed lots matching cost, quantity and variant, without returns",
+    async () => {
+      await pool.query(`
+        ALTER TABLE order_items ADD product_variant_id INT, ADD quantity INT, ADD item_type TEXT, ADD condition_type TEXT;
+        INSERT INTO order_items VALUES (1,1,2,'purchase','second_hand');
+        ${table("sale_cost_allocations")}
+        INSERT INTO sale_cost_allocations (order_item_id,lot_id,quantity,unit_cost_eur) VALUES (1,1,2,10.1234);
+      `);
+      const evidence = () => saleMarginEvidence(pool,[1]);
+      assert.equal((await evidence()).get(1),2025);
+      await pool.query("UPDATE sale_cost_allocations SET returned_quantity=1");
+      assert.equal((await evidence()).size,0);
+      await pool.query("UPDATE sale_cost_allocations SET returned_quantity=0,unit_cost_eur=10");
+      assert.equal((await evidence()).size,0);
+      await pool.query("UPDATE sale_cost_allocations SET unit_cost_eur=10.1234,quantity=1");
+      assert.equal((await evidence()).size,0);
+      await pool.query("UPDATE sale_cost_allocations SET quantity=2");
+      await pool.query("UPDATE commercial_document_files SET content='other' WHERE document_id=?",[document_id]);
+      assert.equal((await evidence()).size,0);
+      await pool.query("UPDATE commercial_document_files SET content=? WHERE document_id=?",[file.buffer,document_id]);
     },
   );
   await t.test(

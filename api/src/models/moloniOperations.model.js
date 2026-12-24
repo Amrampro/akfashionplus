@@ -1,0 +1,376 @@
+import { db, transaction } from "../config/database.js";
+import { withInvoiceLock } from "../services/moloniIssuance.service.js";
+import { saleMarginEvidence } from "./openingLot.model.js";
+import {
+  mainland,
+  operations,
+  prepareOperation,
+  rentalAccount,
+  validDraft,
+  validEntry,
+  validRates,
+  reasons,
+  eligibleReason,
+} from "../services/moloniOperations.service.js";
+
+export async function taxReviews(c, companyId, subject, ids) {
+  if (!ids.length) return new Map();
+  const [rows] = await c.execute(
+    `SELECT r.id,r.subject_id AS target,r.treatment,r.evidence,r.reason,r.destination,r.fiscal_revision AS revision
+       FROM moloni_tax_reviews r JOIN (
+         SELECT MAX(id) id FROM moloni_tax_reviews WHERE company_id=? AND subject=?
+           AND subject_id IN (${ids.map(() => "?").join(",")}) GROUP BY subject_id
+       ) latest ON r.id=latest.id`,
+    [companyId, subject, ...ids],
+  );
+  return new Map(rows.map((r) => [r.target, r]));
+}
+
+// A review is tied to one immutable transaction, never to the product or country alone.
+export async function proposeTreatment(companyId, actor, data) {
+  const { subject, target, treatment, reason, evidence, version, revision } =
+    data;
+  if (
+    !Number.isSafeInteger(target) ||
+    target < 1 ||
+    !["item", "voucher"].includes(subject) ||
+    typeof reason !== "string" ||
+    reason.trim().length < 3 ||
+    reason.length > 500 ||
+    typeof evidence !== "string" ||
+    evidence.trim().length < 2 ||
+    evidence.length > 160 ||
+    typeof treatment !== "string"
+  )
+    return false;
+  async function record(c) {
+    const [[settings]] = await c.execute(
+      "SELECT revision FROM moloni_fiscal_settings WHERE company_id=? FOR UPDATE",
+      [companyId],
+    );
+    if (!settings || settings.revision !== revision) return false;
+    const latest = (await taxReviews(c, companyId, subject, [target])).get(
+      target,
+    );
+    if ((latest?.id ?? 0) !== version) return false;
+    let destination = null;
+    if (subject === "item") {
+      const [[item]] = await c.execute(
+        `SELECT i.id,i.item_type AS type,i.condition_type AS \`condition\`,i.resell_to_company AS gift,
+          ${country} AS country,o.fulfillment_type AS fulfillment,${billing} AS vatProvided
+        FROM order_items i JOIN orders o ON o.id=i.order_id LEFT JOIN branches b ON b.id=o.branch_id
+        WHERE i.id=? AND o.payment_status='paid' AND o.status<>'cancelled'
+          AND NOT EXISTS (SELECT 1 FROM moloni_order_invoices j WHERE j.order_id=o.id
+            AND j.company_id=? AND j.phase<>'pending') FOR UPDATE`,
+        [target, companyId],
+      );
+      if (!item || item.country !== data.destination) return false;
+      destination = item.country;
+      if (
+        treatment === "M13" &&
+        item.condition === "second_hand" &&
+        item.type === "purchase"
+      )
+        item.m13 = (await saleMarginEvidence(c, [target])).has(target);
+      if (!eligibleReason(treatment, item, item)) return false;
+    } else {
+      if (!["VFU", "VFM"].includes(treatment)) return false;
+      const [[payment]] = await c.execute(
+        `SELECT id FROM payments p WHERE id=? AND purpose='gift_card_purchase'
+        AND status='succeeded' AND gift_card_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM stripe_payment_refunds r WHERE r.payment_id=p.id AND r.failed_at IS NULL)
+        FOR UPDATE`,
+        [target],
+      );
+      if (!payment) return false;
+    }
+    const [result] = await c.execute(
+      `INSERT INTO moloni_tax_reviews
+      (company_id,subject,subject_id,fiscal_revision,treatment,destination,evidence,reason,recorded_by)
+      VALUES (?,?,?,?,?,?,?,?,?)`,
+      [
+        companyId,
+        subject,
+        target,
+        revision,
+        treatment,
+        destination,
+        evidence.trim(),
+        reason.trim(),
+        actor,
+      ],
+    );
+    return {
+      id: result.insertId,
+      treatment,
+      reason: reason.trim(),
+      evidence: evidence.trim(),
+      destination,
+      revision,
+    };
+  }
+  if (subject === "voucher") return transaction(record);
+  // Serialize with the worker's last eligibility check and the remote creation.
+  return withInvoiceLock(companyId, async (c) => {
+    await c.beginTransaction();
+    try {
+      const result = await record(c);
+      await c.commit();
+      return result;
+    } catch (error) {
+      await c.rollback();
+      throw error;
+    }
+  });
+}
+
+const domestic = `((o.fulfillment_type='delivery' AND o.shipping_country_code='PT')
+ OR (o.fulfillment_type='pickup' AND b.country_code='PT'))`;
+const zip =
+  "IF(o.fulfillment_type='pickup',b.postal_code,o.shipping_postal_code)";
+const country =
+  "CASE o.fulfillment_type WHEN 'pickup' THEN b.country_code WHEN 'delivery' THEN o.shipping_country_code END";
+const billing =
+  "EXISTS (SELECT 1 FROM order_billing ob WHERE ob.order_id=o.id AND TRIM(ob.vat)<>'')";
+const entriesSql = `SELECT order_item_id AS itemId,kind,amount_cents AS amount,reference,reason,
+ UNIX_TIMESTAMP(recorded_at)*1000 AS recordedAt FROM moloni_rental_entries WHERE company_id=?`;
+
+export function listOperations(companyId, page, search) {
+  return transaction(async (c) => {
+    const [orders] = await c.execute(
+      `SELECT o.id,o.order_number AS reference,o.status,o.payment_status AS paymentStatus,
+        ${country} AS country,o.fulfillment_type AS fulfillment,${billing} AS vatProvided,
+        EXISTS (SELECT 1 FROM moloni_order_invoices j WHERE j.order_id=o.id AND j.company_id=? AND j.phase<>'pending') AS started,
+        UNIX_TIMESTAMP(o.paid_at)*1000 AS paidAt,${zip} AS postalCode,
+        ROUND(o.shipping_total_eur*100) AS shipping,ROUND(o.discount_total_eur*100) AS discount,
+        ROUND(o.refunded_total_eur*100) AS refunded,ROUND(o.paid_total_eur*100) AS paid,
+        ROUND(o.total_eur*100) AS total,COALESCE((SELECT ROUND(SUM(p.amount_eur)*100)
+          FROM payments p WHERE p.order_id=o.id AND p.purpose='order'
+          AND p.method='gift_card' AND p.status='succeeded'),0) AS giftCard
+       FROM orders o LEFT JOIN branches b ON b.id=o.branch_id
+       WHERE o.payment_status IN ('paid','partially_refunded','refunded')
+       ${search ? "AND LOCATE(?,o.order_number)>0" : ""}
+       ORDER BY o.id DESC LIMIT 11 OFFSET ${(page - 1) * 10}`,
+      search ? [companyId, search] : [companyId],
+    );
+    if (!orders.length) return { companyId, items: [], more: false };
+    const ids = orders.slice(0, 10).map((o) => o.id);
+    if (orders.some((o) => o.giftCard > 0)) {
+      // Redemption is a separate payment. Only a single matching issue, with a
+      // proposal for the current revision, can inform the preview.
+      const [cards] = await c.query(
+        `SELECT p.order_id AS orderId,ROUND(p.amount_eur*100) AS amount,
+        (SELECT IF(COUNT(*)=1,MAX(v.id),NULL) FROM payments v
+          WHERE v.gift_card_id=p.gift_card_id AND v.purpose='gift_card_purchase'
+            AND v.status='succeeded' AND NOT EXISTS (SELECT 1 FROM stripe_payment_refunds r
+              WHERE r.payment_id=v.id AND r.failed_at IS NULL)) AS issueId
+        FROM payments p WHERE p.order_id IN (?) AND p.purpose='order'
+          AND p.method='gift_card' AND p.status='succeeded' ORDER BY p.id`,
+        [ids],
+      );
+      const [[state]] = await c.execute(
+        "SELECT revision FROM moloni_fiscal_settings WHERE company_id=?",
+        [companyId],
+      );
+      const treatments = await taxReviews(
+        c,
+        companyId,
+        "voucher",
+        cards.map((p) => p.issueId).filter(Boolean),
+      );
+      for (const card of cards) {
+        const proposed = treatments.get(card.issueId);
+        const order = orders.find((o) => o.id === card.orderId);
+        (order.cards ??= []).push({
+          amount: card.amount,
+          treatment:
+            proposed && proposed.revision === state?.revision
+              ? proposed.treatment
+              : "review",
+        });
+      }
+    }
+    const [items] = await c.query(
+      `SELECT id,order_id AS orderId,product_name AS name,item_type AS type,condition_type AS \`condition\`,
+         (SELECT c.name_pt FROM products p JOIN categories c ON c.id=p.category_id WHERE p.id=i.product_id) AS category,
+         (SELECT p.category_id FROM products p WHERE p.id=i.product_id) AS categoryId,
+         resell_to_company AS gift, ROUND(line_total_eur*100) AS total,
+         ROUND(rental_deposit_eur*100) AS deposit, rental_status AS status,
+         rental_days AS days, DATEDIFF(rental_end_date,rental_start_date) AS duration,
+         ROUND(rental_price_per_day_eur*100) AS daily,quantity AS qty,
+         UNIX_TIMESTAMP(rental_picked_up_at)*1000 AS collectedAt
+       FROM order_items i WHERE order_id IN (?) ORDER BY order_id,id`,
+      [ids],
+    );
+    const lots = await saleMarginEvidence(
+      c,
+      items
+        .filter((i) => i.condition === "second_hand" && i.type === "purchase")
+        .map((i) => i.id),
+    );
+    const reviews = await taxReviews(
+      c,
+      companyId,
+      "item",
+      items.map((i) => i.id),
+    );
+    for (const i of items) {
+      i.m13 = lots.has(i.id);
+      i.cost = lots.get(i.id);
+      i.review = reviews.get(i.id);
+    }
+    const rentals = items.filter((i) => i.type === "rental").map((i) => i.id);
+    const [entries] = rentals.length
+      ? await c.query(entriesSql + " AND order_item_id IN (?) ORDER BY id", [
+          companyId,
+          rentals,
+        ])
+      : [[]];
+    const draft = await readOperationRules(companyId, c);
+    const rates = draft.stale ? [] : draft.categoryRates;
+    return {
+      companyId,
+      more: orders.length > 10,
+      items: orders.slice(0, 10).map((o) =>
+        prepareOperation(
+          o,
+          items.filter((i) => i.orderId === o.id),
+          entries,
+          rates,
+        ),
+      ),
+    };
+  });
+}
+
+// Append-only records of events already documented outside the checkout.
+// Never initiate a transfer, alter the order total or infer a refund from a return.
+export async function registerEntry(companyId, actor, data) {
+  if (!validEntry(data)) return false;
+  try {
+    return await transaction(async (c) => {
+      const [[item]] = await c.execute(
+        `SELECT ROUND((i.line_total_eur-i.rental_deposit_eur)*100) AS gross,
+          ROUND(i.rental_deposit_eur*100) AS deposit,i.rental_status AS status,
+          UNIX_TIMESTAMP(i.rental_picked_up_at)*1000 AS collectedAt,
+          UNIX_TIMESTAMP(o.paid_at)*1000 AS paidAt,${zip} AS postalCode,
+          o.payment_status AS paymentStatus,o.status AS orderStatus
+         FROM order_items i JOIN orders o ON o.id=i.order_id LEFT JOIN branches b ON b.id=o.branch_id
+         WHERE i.id=? AND i.item_type='rental' AND o.paid_at IS NOT NULL AND ${domestic}
+           AND o.payment_status IN ('paid','partially_refunded','refunded') FOR UPDATE`,
+        [data.itemId],
+      );
+      if (!item || !mainland(item)) return false;
+      const [entries] = await c.execute(
+        entriesSql + " AND order_item_id=? FOR UPDATE",
+        [companyId, data.itemId],
+      );
+      if (
+        entries.length !== data.version ||
+        !rentalAccount(item, [...entries, data], true)
+      )
+        return false;
+      if (
+        data.kind === "advance" &&
+        (item.orderStatus === "cancelled" ||
+          item.paymentStatus !== "paid" ||
+          item.status === "cancelled" ||
+          (item.collectedAt && item.paidAt >= item.collectedAt))
+      )
+        return false;
+      if (
+        ["compensation", "supplement"].includes(data.kind) &&
+        (!["returned", "damaged", "lost"].includes(item.status) ||
+          item.paymentStatus === "refunded")
+      )
+        return false;
+      await c.execute(
+        `INSERT INTO moloni_rental_entries
+        (company_id,order_item_id,kind,amount_cents,reference,reason,recorded_by)
+        VALUES (?,?,?,?,?,?,?)`,
+        [
+          companyId,
+          data.itemId,
+          data.kind,
+          data.amount,
+          data.reference.trim(),
+          data.reason.trim(),
+          actor,
+        ],
+      );
+      return true;
+    });
+  } catch (e) {
+    if (e.code === "ER_DUP_ENTRY") return false;
+    throw e;
+  }
+}
+
+export async function readOperationRules(companyId, c = db) {
+  const [[state]] = await c.execute(
+    `SELECT revision,catalog FROM moloni_fiscal_settings WHERE company_id=?`,
+    [companyId],
+  );
+  const [[row]] = await c.execute(
+    `SELECT id,fiscal_revision AS revision,rules,category_rates AS categoryRates FROM moloni_operation_drafts WHERE company_id=? ORDER BY id DESC LIMIT 1`,
+    [companyId],
+  );
+  const [categories] = await c.execute(
+    "SELECT id,name_pt AS name FROM categories ORDER BY name_pt,id",
+  );
+  const [destinations] = await c.execute(
+    "SELECT country_code AS country FROM delivery_countries ORDER BY country_code",
+  );
+  const decode = (v) => (typeof v === "string" ? JSON.parse(v) : v);
+  const catalog = decode(state?.catalog);
+  return {
+    companyId,
+    revision: state?.revision ?? 0,
+    version: row?.id ?? 0,
+    stale: !!row && row.revision !== state?.revision,
+    operations,
+    rules: decode(row?.rules) ?? {},
+    categories,
+    countries: destinations.map((d) => d.country),
+    categoryRates: decode(row?.categoryRates) ?? [],
+    reasons: Object.entries(reasons).map(([code, [group, law]]) => ({
+      code,
+      group,
+      law,
+      available:
+        catalog?.zone === "PT" &&
+        !!catalog.exemptions?.some((v) => v.code === code),
+    })),
+    rates:
+      catalog?.zone === "PT" ? catalog.vat.filter((v) => v.value === 23) : [],
+  };
+}
+
+export async function saveOperationRules(companyId, actor, data) {
+  if (!validDraft(data.rules)) return false;
+  return transaction(async (c) => {
+    const [[state]] = await c.execute(
+      "SELECT revision FROM moloni_fiscal_settings WHERE company_id=? FOR UPDATE",
+      [companyId],
+    );
+    if (!state || data.revision !== state.revision) return false;
+    const previous = await readOperationRules(companyId, c);
+    if (
+      previous.version !== data.version ||
+      !validRates(data.categoryRates, previous.categories, previous.countries)
+    )
+      return false;
+    await c.execute(
+      `INSERT INTO moloni_operation_drafts (company_id,fiscal_revision,rules,category_rates,recorded_by)
+       VALUES (?,?,?,?,?)`,
+      [
+        companyId,
+        state.revision,
+        JSON.stringify(data.rules),
+        JSON.stringify(data.categoryRates),
+        actor,
+      ],
+    );
+    return readOperationRules(companyId, c);
+  });
+}

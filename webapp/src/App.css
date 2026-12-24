@@ -6727,6 +6727,86 @@ textarea:focus {
   gap: 8px;
 }
 
+.op-review, .op-rental {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.op-review .supplier-actions {
+  flex-wrap: wrap;
+}
+.op-review input, .op-review select {
+  min-width: 0;
+  width: 100%;
+  min-height: 42px;
+  padding: 8px;
+  border: 1px solid var(--ak-line);
+  border-radius: 5px;
+  color: #071846;
+  background: white;
+}
+.op-review .supplier-actions input {
+  flex: 1 1 170px;
+}
+.op-review summary {
+  font-weight: 700;
+  cursor: pointer;
+  padding-block: 10px;
+}
+.op-review details, .op-row {
+  border-top: 1px solid var(--ak-line);
+}
+.op-row {
+  padding-block: 14px;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 2fr) minmax(110px, 1fr) minmax(125px, 1fr);
+  font-variant-numeric: tabular-nums;
+}
+.op-rental {
+  border-left: 3px solid var(--ak-gold);
+  padding-left: 14px;
+  margin-bottom: 14px;
+}
+.op-rental > button, .op-review .op-propose {
+  justify-self: start;
+  border: 1px solid var(--ak-gold);
+  border-radius: 5px;
+  background: white;
+  color: #071846;
+  padding: 10px 14px;
+  font-weight: 700;
+}
+.op-review .op-propose {
+  margin-bottom: 10px;
+  padding: 6px 12px;
+}
+.op-row > button, .op-review .moloni-fields > button {
+  display: inline-grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  align-self: end;
+  justify-self: end;
+  border: 1px solid var(--ak-line);
+  background: white;
+  color: #071846;
+  border-radius: 5px;
+}
+.op-review .moloni-fields > button {
+  color: white;
+  background: #071846;
+}
+.op-review button:disabled { opacity: .6; cursor: not-allowed; }
+.op-review .moloni-fields select { text-overflow: ellipsis; }
+.op-rental .moloni-fields {
+  margin-bottom: 12px;
+}
+@media (max-width: 720px) {
+  .op-row { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+}
+
 .moloni-fiscal, .moloni-fields, .moloni-rules {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

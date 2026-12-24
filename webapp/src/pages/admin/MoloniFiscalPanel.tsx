@@ -53,7 +53,6 @@ export default function MoloniFiscalPanel({
     dateStyle: "medium",
     timeStyle: "short",
   });
-  const rates = new Intl.NumberFormat(locale, { maximumFractionDigits: 4 });
   const unavailable = !ready
     ? "moloni.notConfigured"
     : !enabled
@@ -87,7 +86,12 @@ export default function MoloniFiscalPanel({
       const result =
         action === "refresh"
           ? await post<Settings>("/moloni/fiscal/refresh", stamp)
-          : await put<Settings>("/moloni/fiscal", { ...stamp, draft });
+          : await put<Settings>("/moloni/fiscal", {
+              ...stamp,
+              draft: Object.fromEntries(Object.entries(draft).filter(
+                ([key]) => !key.startsWith("AO.") && !["PT.shipping", "PT.deposit", "PT.gift"].includes(key),
+              )),
+            });
       setSaved(result);
       setEdits(undefined);
       setNotice(
@@ -136,24 +140,6 @@ export default function MoloniFiscalPanel({
     );
   }
 
-  const rules = catalog && (
-    <>
-      <optgroup label={label("vat")}>
-        {catalog.vat.map((v) => (
-          <option key={v.id} value={"vat:" + v.id}>
-            {rates.format(v.value)} % · {v.name}
-          </option>
-        ))}
-      </optgroup>
-      <optgroup label={label("exemptions")}>
-        {catalog.exemptions.map((r) => (
-          <option key={r.code} value={"exempt:" + r.code}>
-            {r.code} · {r.name}
-          </option>
-        ))}
-      </optgroup>
-    </>
-  );
 
   return (
     <>
@@ -259,21 +245,16 @@ export default function MoloniFiscalPanel({
                 </option>
               )),
             )}
-            {["PT", "AO"].map((code) => (
-              <div key={code} className="moloni-fields">
-                <strong>{code === "PT" ? "Portugal" : "Angola"}</strong>
-                {[
-                  "sale",
-                  "second_hand",
-                  "rental",
-                  "shipping",
-                  "deposit",
-                  "gift",
-                ].map((key) =>
-                  field(code + "." + key, label(key), rules, code),
-                )}
-              </div>
-            ))}
+            <div className="moloni-fields">
+              <strong>Portugal</strong>
+              {["sale","second_hand","rental"].map((key) => field("PT." + key, label(key),
+                key === "second_hand" ?
+                  catalog.exemptions.filter(r=>r.code==="M13").map(r=>
+                    <option key={r.code} value={"exempt:"+r.code}>{r.code} · {r.name}</option>) :
+                  catalog.vat.filter(v=>v.value===23).map(v=>
+                    <option key={v.id} value={"vat:"+v.id}>23 % · {v.name}</option>), "PT"))}
+              <small>{t["moloni.ops.separate"]}</small>
+            </div>
             {!!selectedReasons?.length && (
               <div className="moloni-reasons">
                 <strong>{label("exemptions")}</strong>

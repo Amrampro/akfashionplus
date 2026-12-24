@@ -8,11 +8,12 @@ import {
 } from "./moloniReceipt.service.js";
 import { fiscalSettings } from "./moloniFiscal.service.js";
 import { invoiceConfig } from "./moloniInvoices.service.js";
+import { cardState, cents } from "./moloniOperations.service.js";
+import {taxReviews} from "../models/moloniOperations.model.js";
 
 const writable = () =>
   process.env.MOLONI_CREDIT_WRITES_ENABLED === "true" &&
   invoiceConfig().mode !== "off";
-const cents = (n) => Math.round(n * 100);
 const digest = (value) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
 function check(value, code = "special.conflict") {
@@ -43,10 +44,13 @@ const lists = {
       AND NOT EXISTS (SELECT 1 FROM stripe_payment_refunds r JOIN payments p ON p.id=r.payment_id
         WHERE p.order_id=o.id AND r.failed_at IS NULL)
     ORDER BY o.updated_at DESC,o.id DESC`,
-  cards: `SELECT p.id,p.payment_reference AS reference,p.amount_eur AS amount,
-    CASE WHEN EXISTS (SELECT 1 FROM stripe_payment_refunds r WHERE r.payment_id=p.id AND r.failed_at IS NULL)
-      THEN 'cardRefund' ELSE 'cardPurchase' END AS state
-    FROM payments p WHERE p.purpose='gift_card_purchase' AND p.status IN ('succeeded','refunded')
+  cards: `SELECT p.id,p.payment_reference AS reference,p.amount_eur AS amount,p.status,
+    g.status AS cardStatus,g.initial_balance_eur AS initial,g.current_balance_eur AS balance,
+    g.reserved_balance_eur AS reserved, UNIX_TIMESTAMP(g.expires_at)*1000 AS expiresAt,
+    (g.status='expired' OR g.expires_at<=NOW()) AS expired,
+    EXISTS (SELECT 1 FROM stripe_payment_refunds r WHERE r.payment_id=p.id AND r.failed_at IS NULL) AS refunded
+    FROM payments p JOIN gift_cards g ON g.id=p.gift_card_id
+    WHERE p.purpose='gift_card_purchase' AND p.status IN ('succeeded','refunded')
     ORDER BY p.id DESC`,
   rentals: `SELECT i.id,o.order_number AS reference,i.product_name AS name,j.document_number AS invoice,
     i.line_total_eur-i.rental_deposit_eur AS amount,i.rental_deposit_eur AS deposit,i.rental_days AS days,
@@ -76,9 +80,19 @@ export async function listSpecial(companyId, kind, page, target = null) {
       : lists[kind] + " LIMIT 13 OFFSET " + (page - 1) * 12,
     target ? [companyId, target] : kind === "cards" ? [] : [companyId],
   );
+  const items = rows.slice(0, 12);
+  if (kind === "cards") {
+    const reviews=await taxReviews(db,companyId,"voucher",items.map(item=>item.id));
+    for (const card of items) {
+      card.review=reviews.get(card.id);
+      card.state = cardState({
+        ...card, balance: cents(card.balance), amount: cents(card.amount), initial: cents(card.initial),
+      });
+    }
+  }
   return {
     companyId,
-    items: rows.slice(0, 12),
+    items,
     more: rows.length > 12,
     writeEnabled: writable(),
   };

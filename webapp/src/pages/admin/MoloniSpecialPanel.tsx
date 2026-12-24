@@ -10,6 +10,7 @@ import {
 import { LanguageContext } from "../../contexts/LanguageContext";
 import { useAdminData } from "../../hooks/useAdminData";
 import { post } from "../../services/api";
+import { TaxReview, type Draft, type Review } from "./MoloniOperationsPanel";
 
 type Entry = {
   id: number;
@@ -25,6 +26,10 @@ type Entry = {
   days?: number;
   rentalStatus?: string;
   giftStatus?: string;
+  balance?: number;
+  reserved?: number;
+  expiresAt?: number;
+  review?: Review;
 };
 type List = {
   companyId: number | null;
@@ -60,6 +65,8 @@ export default function MoloniSpecialPanel({
   const [page, setPage] = useState(1);
   const [version, setVersion] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [reviewing,setReviewing] = useState(false);
+  const draft = useAdminData<Draft>(kind==="cards"?"/moloni/operations/rules":"",version);
   const [failure, setFailure] = useState("");
   const [done, setDone] = useState<number>();
   const [preview, setPreview] = useState<Preview & { id: number }>();
@@ -135,7 +142,7 @@ export default function MoloniSpecialPanel({
             type="button"
             key={key}
             aria-pressed={kind === key}
-            disabled={busy}
+            disabled={busy || reviewing}
             onClick={() => {
               setFocus(undefined);
               setKind(key);
@@ -163,6 +170,7 @@ export default function MoloniSpecialPanel({
           {ready ? t["moloni.sync.readOnly"] : t["moloni.paused"]}
         </div>
       )}
+      {kind === "cards" && <p className="moloni-message">{t["moloni.ops.vfm"]}</p>}
       {(error || failure) && (
         <div role="alert" className="moloni-message">
           {t[error || failure] || t["moloni.unavailable"]}
@@ -186,12 +194,17 @@ export default function MoloniSpecialPanel({
               <strong>{row.reference}</strong>
               {row.invoice && <small>{row.invoice}</small>}
               {row.name && <small>{row.name}</small>}
+              {!!row.expiresAt && <small>{t["moloni.ops.expires"]} : {new Date(row.expiresAt).toLocaleDateString(locale, {timeZone:"Europe/Lisbon"})}</small>}
               {row.state && (
                 <small>
                   {label(row.state)}
                   {row.creditId ? " #" + row.creditId : ""}
                 </small>
               )}
+              {kind==="cards" && row.state!=="cardRefund" && <TaxReview
+                companyId={companyId} setLocked={v=>{setLocked(v);setReviewing(v);}}
+                subject="voucher" draft={draft.data} target={row.id} refresh={()=>refresh(page)}
+                choices={["VFU","VFM"]} previous={row.review} disabled={reviewing}/>}
               {row.rentalStatus && (
                 <small>
                   {label("status." + row.rentalStatus)} · {row.quantity} ×{" "}
@@ -204,6 +217,8 @@ export default function MoloniSpecialPanel({
             </div>
             <div>
               <strong>{money.format(row.amount)}</strong>
+              {row.balance != null && <small>{t["moloni.ops.balance"]} : {money.format(row.balance)}</small>}
+              {!!row.reserved && <small>{t["moloni.ops.reserved"]} : {money.format(row.reserved)}</small>}
               {row.deposit != null && (
                 <small>
                   {t["moloni.fiscal.deposit"]} : {money.format(row.deposit)}
@@ -288,7 +303,7 @@ export default function MoloniSpecialPanel({
       })}
       <div className="supplier-actions">
         <button
-          disabled={page === 1 || busy}
+          disabled={page === 1 || busy || reviewing}
           title={t["moloni.sync.previous"]}
           aria-label={t["moloni.sync.previous"]}
           onClick={() => refresh(page - 1)}
@@ -297,7 +312,7 @@ export default function MoloniSpecialPanel({
         </button>
         {page}
         <button
-          disabled={!data?.more || busy}
+          disabled={!data?.more || busy || reviewing}
           title={t["moloni.sync.next"]}
           aria-label={t["moloni.sync.next"]}
           onClick={() => refresh(page + 1)}
@@ -305,7 +320,7 @@ export default function MoloniSpecialPanel({
           <ArrowRight size={16} />
         </button>
         <button
-          disabled={busy}
+          disabled={busy || reviewing}
           title={t["inventory.refresh"]}
           aria-label={t["inventory.refresh"]}
           onClick={() => refresh(page)}

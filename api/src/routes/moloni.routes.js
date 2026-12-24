@@ -18,6 +18,13 @@ import {
 } from "../services/moloniFiscal.service.js";
 import { fail, ok } from "../utils/apiResponse.js";
 import {
+  listOperations,
+  proposeTreatment,
+  readOperationRules,
+  registerEntry,
+  saveOperationRules,
+} from "../models/moloniOperations.model.js";
+import {
   lastClosedMonth,
   monthRange,
   retrieveSaft,
@@ -227,6 +234,54 @@ router.post("/test", limitTests, async (req, res) => {
   );
   if (result !== "verified") return fail(res, 502, "moloni." + result);
   return ok(res, { companyId, companyName, result });
+});
+
+router.get("/operations", async (req, res) => {
+  const { companyId } = moloniConfig();
+  const page = Number(req.query.page ?? 1);
+  const search = req.query.search ?? "";
+  if (!companyId) return fail(res, 409, "moloni.notConfigured");
+  if (!Number.isInteger(page) || page < 1 || page > 100000 ||
+      typeof search !== "string" || search.length > 80)
+    return fail(res, 422, "moloni.invalid");
+  return ok(res, await listOperations(companyId, page, search.trim()));
+});
+
+const limitOperations=rateLimit({
+  windowMs:60000,limit:30,keyGenerator:req=>String(req.user.id),
+  handler:(_req,res)=>fail(res,429,"moloni.limited"),
+});
+router.post("/operations/reviews", limitOperations, async (req, res) => {
+  const { companyId } = moloniConfig();
+  if (!companyId || req.body?.companyId !== companyId)
+    return fail(res, 409, "moloni.mismatch");
+  const result=await proposeTreatment(companyId,req.user.id,req.body);
+  if(!result)return fail(res,409,"moloni.ops.invalidReview");
+  return ok(res,result);
+});
+
+router.post("/operations/entries", limitOperations, async (req, res) => {
+  const { companyId } = moloniConfig();
+  if (!companyId || req.body?.companyId !== companyId)
+    return fail(res, 409, "moloni.mismatch");
+  if (!(await registerEntry(companyId, req.user.id, req.body)))
+    return fail(res, 409, "moloni.ops.conflict");
+  return ok(res, { recorded: true });
+});
+
+router.get("/operations/rules", async (_req, res) => {
+  const { companyId } = moloniConfig();
+  if (!companyId) return fail(res, 409, "moloni.notConfigured");
+  return ok(res, await readOperationRules(companyId));
+});
+
+router.put("/operations/rules", limitOperations, async (req, res) => {
+  const { companyId } = moloniConfig();
+  if (!companyId || req.body?.companyId !== companyId)
+    return fail(res, 409, "moloni.mismatch");
+  const result = await saveOperationRules(companyId, req.user.id, req.body);
+  if (!result) return fail(res, 409, "moloni.ops.invalidRules");
+  return ok(res, result);
 });
 
 router.get("/fiscal", async (_req, res) => {

@@ -6,6 +6,8 @@ import {
   moloniRequest,
 } from "./moloni.service.js";
 import { fiscalSettings } from "./moloniFiscal.service.js";
+import { mainland, splitShipping } from "./moloniOperations.service.js";
+import { saleMarginEvidence } from "../models/openingLot.model.js";
 
 export class InvoiceProblem extends Error {}
 function requireValue(condition, reason) {
@@ -27,10 +29,12 @@ export function portugueseSaleRule(catalog, draft, kind) {
 }
 
 function invoiceLine(item, ordering, { catalog, draft }) {
-  const rule = draft["PT." + item.kind];
-  if (item.kind === "sale" || item.kind === "second_hand")
-    requireValue(portugueseSaleRule(catalog, draft, item.kind), "taxRule");
+  const regime = item.regime ?? item.kind;
+  const rule = draft["PT." + regime];
+  if (regime === "sale" || regime === "second_hand")
+    requireValue(portugueseSaleRule(catalog, draft, regime), "taxRule");
   const vat = catalog.vat.find((t) => "vat:" + t.id === rule);
+  if (regime === "rental") requireValue(vat?.value === 23, "taxRule");
   const exempt = catalog.exemptions.find((t) => "exempt:" + t.code === rule);
   requireValue(vat || exempt, "taxRule");
   requireValue(positiveId(item.remoteId), "productLink");
@@ -76,6 +80,7 @@ export async function receiptPlan(connection, job) {
     `SELECT o.user_id,o.total_eur,o.subtotal_eur,o.shipping_total_eur,o.discount_total_eur,
        o.paid_total_eur,o.refunded_total_eur,o.payment_status,o.status,o.resell_to_company,
        o.fulfillment_type,o.shipping_country_code,b.country_code AS branchCountry,
+       IF(o.fulfillment_type='pickup',b.postal_code,o.shipping_postal_code) AS postalCode,
        UNIX_TIMESTAMP(o.paid_at)*1000 AS paidAt
      FROM orders o LEFT JOIN branches b ON b.id=o.branch_id WHERE o.id=?`,
     [orderId],
@@ -99,7 +104,7 @@ export async function receiptPlan(connection, job) {
   const domestic =
     (order.fulfillment_type === "delivery" && order.shipping_country_code === "PT") ||
     (order.fulfillment_type === "pickup" && order.branchCountry === "PT");
-  requireValue(domestic, "destination");
+  requireValue(domestic && mainland(order), "destination");
   const settings = await fiscalSettings(companyId, connection);
   const { catalog, draft } = settings;
   requireValue(
@@ -129,14 +134,17 @@ export async function receiptPlan(connection, job) {
   requireValue(positiveId(customerId), "customerLink");
 
   const [lines] = await connection.execute(
-    `SELECT i.item_type,i.resell_to_company,i.product_variant_id AS variantId,
+    `SELECT i.id,i.item_type,i.resell_to_company,i.product_variant_id AS variantId,
+       EXISTS (SELECT 1 FROM moloni_tax_reviews r WHERE r.company_id=l.company_id
+        AND r.subject='item' AND r.subject_id=i.id) AS underReview,
        i.product_name,i.size,i.color,i.condition_type,i.quantity AS qty,
        i.unit_price_eur AS price,i.line_total_eur AS total,l.remote_id AS remoteId,
        i.rental_days,i.rental_price_per_day_eur,i.rental_deposit_eur,i.rental_status,
+       UNIX_TIMESTAMP(i.rental_picked_up_at)*1000 AS collectedAt,
        DATE_FORMAT(i.rental_start_date,'%Y-%m-%d') AS startDate,
        DATEDIFF(i.rental_end_date,i.rental_start_date) AS duration,
        DATE_FORMAT(i.rental_end_date,'%Y-%m-%d') AS endDate,
-       g.amount_eur AS giftAmount,g.status AS giftStatus
+       g.status AS giftStatus
      FROM order_items i LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind='variant'
        AND l.local_id=i.product_variant_id LEFT JOIN company_resales g ON g.order_item_id=i.id
        WHERE i.order_id=? ORDER BY i.id`,
@@ -154,7 +162,17 @@ export async function receiptPlan(connection, job) {
     "lineAmount",
   );
   const items = [];
-  function service(kind, name, qty, price, total) {
+  requireValue(!lines.some(i=>i.underReview), "operationsReview");
+  // An old generic FR approval is not an approval of the new operations.
+  if (order.shipping_total_eur || lines.some(i => i.item_type === "rental"))
+    requireValue(job.mode === "draft", "operationsReview");
+  const used=lines.filter(i=>i.condition_type==="second_hand" && i.item_type==="purchase" && !i.resell_to_company);
+  if(used.length) {
+    requireValue(job.mode==="draft","specialCase");
+    const lots=await saleMarginEvidence(connection,used.map(i=>i.id));
+    requireValue(used.every(i=>lots.has(i.id)),"operationsReview");
+  }
+  function service(kind, name, qty, price, total, regime) {
     const remoteId = Number(
       process.env["MOLONI_" + kind.toUpperCase() + "_PRODUCT_ID"],
     );
@@ -163,7 +181,7 @@ export async function receiptPlan(connection, job) {
       !items.some((i) => i.remoteId === remoteId && i.kind !== kind),
       "service",
     );
-    items.push({ kind, name, qty, price, total, remoteId });
+    items.push({ kind, name, qty, price, total, remoteId, regime });
   }
   for (const i of lines) {
     const name = [i.product_name, i.size, i.color].filter(Boolean).join(" · ");
@@ -188,6 +206,8 @@ export async function receiptPlan(connection, job) {
           fee + cents(deposit) === cents(i.total),
         "lineAmount",
       );
+      // Only a separate document can account for an advance or guarantee.
+      requireValue(!deposit && i.collectedAt && order.paidAt >= i.collectedAt, "operationsReview");
       service(
         "rental",
         `Aluguer ${i.startDate} / ${i.endDate} · ${name}`,
@@ -195,23 +215,11 @@ export async function receiptPlan(connection, job) {
         i.price,
         fee / 100,
       );
-      // Checkout stores one deposit per rental line, not per unit or per day.
-      if (deposit > 0)
-        service("deposit", "Caução · " + name, 1, deposit, deposit);
     } else if (i.resell_to_company) {
-      requireValue(
-        i.giftAmount === i.total &&
-          !["cancelled", "rejected"].includes(i.giftStatus),
-        "gift",
-      );
-      service("gift", "Oferta · " + name, i.qty, i.price, i.total);
+      throw new InvoiceProblem("operationsReview");
     } else {
       requireValue(i.item_type === "purchase" && !i.giftStatus, "specialCase");
       requireValue(["new", "second_hand"].includes(i.condition_type), "specialCase");
-      // The product condition alone does not establish eligibility for M13.
-      // Allow review in a draft but never automatically issue on that basis.
-      if (i.condition_type === "second_hand")
-        requireValue(job.mode === "draft", "specialCase");
       items.push({
         ...i,
         kind: i.condition_type === "new" ? "sale" : "second_hand",
@@ -220,13 +228,12 @@ export async function receiptPlan(connection, job) {
     }
   }
   if (order.shipping_total_eur > 0) {
-    service(
-      "shipping",
-      "Portes de envio",
-      1,
-      order.shipping_total_eur,
-      order.shipping_total_eur,
-    );
+    const parts = splitShipping(cents(order.shipping_total_eur),
+      items.map(i => ({kind:i.kind,gross:cents(i.total)})));
+    requireValue(parts, "lineAmount");
+    const names = {sale:"venda",second_hand:"segunda mão",rental:"aluguer"};
+    for (const {kind,gross} of parts)
+      service("shipping", "Portes de envio · " + names[kind], 1, gross/100, gross/100, kind);
   }
   const products = items.map((item, index) =>
     invoiceLine(item, index + 1, settings),
@@ -242,6 +249,7 @@ export async function receiptPlan(connection, job) {
     "payment",
   );
   const date = new Date(order.paidAt).toISOString();
+  requireValue(!paid.some(p=>p.method==="gift_card"), "operationsReview");
   const payments = paid.map((p) => {
     const paymentMethodId = Number(draft["payments." + p.method]);
     requireValue(

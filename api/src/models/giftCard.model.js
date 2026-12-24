@@ -122,7 +122,7 @@ export async function listGiftCards(user, filters = {}) {
            gc.current_balance_eur - gc.reserved_balance_eur
          ) AS available_balance_eur,
          gc.source,
-         gc.status,
+         CASE WHEN gc.status='active' AND gc.expires_at<=NOW() THEN 'expired' ELSE gc.status END AS status,
          gc.expires_at,
          gc.activated_at,
          gc.assigned_at,
@@ -147,6 +147,7 @@ export async function listGiftCards(user, filters = {}) {
      FROM v_user_gift_cards
      WHERE (:admin = 1 OR owner_user_id = :user_id)
        AND (:status IS NULL OR status = :status)
+       AND (status <> 'active' OR expires_at IS NULL OR expires_at > NOW())
      ORDER BY created_at DESC`,
     {
       admin: user.role === "admin" ? 1 : 0,
@@ -223,7 +224,7 @@ export async function createGiftCard(payload, connection = db) {
 
 export async function lockGiftCard(cardId, connection = db) {
   const [rows] = await connection.execute(
-    "SELECT * FROM gift_cards WHERE id = ? FOR UPDATE",
+    "SELECT *, expires_at IS NOT NULL AND expires_at <= NOW() AS expired FROM gift_cards WHERE id = ? FOR UPDATE",
     [cardId],
   );
   return rows[0] || null;

@@ -1,0 +1,488 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import mysql from "mysql2/promise";
+import { db } from "../src/config/database.js";
+import {
+  eligibleReason,
+  reasons,
+  market,
+  splitShipping,
+  rentalAccount,
+  prepareOperation,
+  validDraft,
+  validRates,
+  cardState,
+} from "../src/services/moloniOperations.service.js";
+import { canUseGiftCard } from "../src/services/giftCard.service.js";
+import {
+  listOperations,
+  saveOperationRules,
+  readOperationRules,
+  registerEntry,
+  proposeTreatment,
+} from "../src/models/moloniOperations.model.js";
+import { reconcile } from "../src/services/moloniFiscal.service.js";
+
+const sale = { id: 1, type: "purchase", condition: "new", total: 12300 };
+const pt = {
+  country: "PT",
+  postalCode: "1100-001",
+  fulfillment: "delivery",
+  shipping: 0,
+  discount: 0,
+  paidAt: 200,
+  paymentStatus: "paid",
+  paid: 12300,
+  total: 12300,
+};
+
+test("requested AT codes distinguish exemptions, margin, reverse charge and non-taxation", () => {
+  assert.deepEqual(
+    Object.keys(reasons),
+    "M05 M07 M10 M13 M16 M30 M31 M32 M33 M34 M44 M45 M46 M99".split(" "),
+  );
+  assert.deepEqual(
+    ["M05", "M13", "M33", "M44", "M46", "M99"].map((k) => reasons[k][0]),
+    ["exempt", "margin", "reverse", "nonLocal", "taxFree", "nonTax"],
+  );
+  const catalog = {
+    zone: "PT",
+    series: {},
+    payments: [],
+    vat: [{ id: 1, value: 23 }],
+    exemptions: [{ code: "M05" }, { code: "M13" }],
+  };
+  const draft = {
+    "PT.sale": "vat:1",
+    "AO.sale": "exempt:M05",
+    "PT.shipping": "vat:1",
+    "PT.rental": "exempt:M13",
+    "PT.deposit": "exempt:M05",
+  };
+  assert.deepEqual(reconcile({ draft, catalog }, catalog), {
+    draft: { "PT.sale": "vat:1" },
+    removed: 4,
+  });
+  const mapping = { reason: "review", document: "", moloni: "", saft: "M05" };
+  assert.equal(validDraft({ deposit: mapping }), false);
+  assert.equal(validDraft({ VFM: mapping }), false);
+  assert.equal(validDraft({ second_hand: { ...mapping, saft: "M13" } }), true);
+  assert.equal(validDraft({ sale: { ...mapping, saft: "M99" } }), false);
+  assert.equal(validDraft({ issued: mapping }), false);
+});
+
+test("geography only narrows proposals: no automatic export, EU exemption or M13", () => {
+  assert.deepEqual(["PT", "ES", "AO", null].map(market), [
+    "domestic",
+    "eu",
+    "international",
+    "unknown",
+  ]);
+  const ao = { ...pt, country: "AO" };
+  const eu = { ...pt, country: "ES" };
+  const line = prepareOperation(ao, [sale], []).rows[0];
+  assert.ok(line.choices.includes("M05"));
+  assert.equal(line.vat, null);
+  assert.equal(line.review, undefined);
+  assert.ok(!eligibleReason("M05", sale, { ...ao, fulfillment: "pickup" }));
+  assert.ok(!eligibleReason("M05", { ...sale, type: "rental" }, ao));
+  assert.ok(!eligibleReason("M05", sale, eu));
+  assert.ok(!eligibleReason("M16", sale, eu));
+  assert.ok(eligibleReason("M16", sale, { ...eu, vatProvided: true }));
+  assert.ok(!eligibleReason("M16", sale, { ...pt, vatProvided: true }));
+  assert.ok(!eligibleReason("M45", sale, ao));
+  assert.ok(!eligibleReason("M13", { ...sale, condition: "second_hand" }, pt));
+  assert.ok(!eligibleReason("M13", { ...sale, m13: true }, pt));
+  const used = { ...sale, condition: "second_hand", m13: true, cost: 3000 };
+  assert.ok(eligibleReason("M13", used, pt));
+  assert.ok(!eligibleReason("M13", used, ao));
+  assert.equal(prepareOperation(pt, [used], []).rows[0].margin, 9300);
+  assert.equal(prepareOperation(pt, [used], []).rows[0].vat, null);
+  assert.equal(prepareOperation(pt, [sale], []).rows[0].vat, 2300);
+  for (const order of [
+    { postalCode: null },
+    { postalCode: "9000-001" },
+    { discount: 100 },
+    { refunded: 1 },
+  ]) {
+    assert.equal(
+      prepareOperation({ ...pt, ...order }, [sale], []).rows[0].vat,
+      null,
+    );
+  }
+  assert.equal(
+    prepareOperation(pt, [{ ...sale, review: { treatment: "M07" } }], [])
+      .rows[0].vat,
+    null,
+  );
+});
+
+test("foreign comparison uses only exact category, country and type and preserves mixed rate freight", () => {
+  const first = {
+    country: "ES",
+    categoryId: 1,
+    kind: "sale",
+    bps: 2000,
+    evidence: "sample",
+  };
+  const rates = [first, { ...first, categoryId: 2, bps: 1000 }];
+  const valid = (rows) =>
+    validRates(rows, [{ id: 1 }, { id: 2 }], ["ES", "PT"]);
+  assert.ok(valid(rates));
+  assert.ok(!valid([...rates, first]));
+  for (const entry of [
+    { country: "PT" },
+    { categoryId: 3 },
+    { bps: 0 },
+    { bps: -2 },
+    { country: "AO" },
+    { kind: "gift" },
+    { evidence: " " },
+  ]) {
+    assert.ok(!valid([{ ...first, ...entry }]));
+  }
+  const items = [
+    { ...sale, total: 12000, categoryId: 1 },
+    { ...sale, id: 2, total: 11000, categoryId: 2 },
+  ];
+  const order = {
+    ...pt,
+    country: "ES",
+    paid: 23230,
+    total: 23230,
+    shipping: 230,
+  };
+  const preview = prepareOperation(order, items, [], rates);
+  assert.deepEqual(
+    preview.rows.map((i) => i.vat),
+    [2000, 1000],
+  );
+  assert.deepEqual(
+    preview.shipping.map((i) => [i.gross, i.vat]),
+    [
+      [110, 10],
+      [120, 20],
+    ],
+  );
+  assert.equal(
+    prepareOperation(order, items, [], [{ ...first, kind: "rental" }]).rows[0]
+      .vat,
+    null,
+  );
+});
+
+test("mixed freight conserves every cent and never weights a guarantee", () => {
+  const items = [
+    { kind: "sale", gross: 100 },
+    { kind: "rental", gross: 100 },
+    { kind: "second_hand", gross: 100 },
+  ];
+  for (let n = 0; n < 500; n++) {
+    const parts = splitShipping(n, items);
+    assert.deepEqual(parts, splitShipping(n, [...items].reverse()));
+    assert.equal(
+      parts.reduce((sum, p) => sum + p.gross, 0),
+      n,
+    );
+  }
+  assert.equal(splitShipping(1, []), null);
+  assert.equal(splitShipping(1, [{ kind: "gift", gross: 3 }]), null);
+  const lines = [
+    sale,
+    { ...sale, id: 2, condition: "second_hand" },
+    {
+      id: 3,
+      type: "rental",
+      days: 1,
+      duration: 1,
+      qty: 1,
+      daily: 12300,
+      total: 62300,
+      deposit: 50000,
+    },
+  ];
+  const op = prepareOperation(
+    { ...pt, total: 87269, paid: 87269, shipping: 369 },
+    lines,
+    [],
+  );
+  assert.equal(op.review, false);
+  assert.deepEqual(
+    op.shipping.map((p) => [p.gross, p.vat]),
+    [
+      [123, 23],
+      [123, null],
+      [123, 23],
+    ],
+  );
+  assert.equal(op.rows[2].vat, 2300);
+});
+
+test("advance VAT comes off only once; compensation, service and deposit refund stay separate", () => {
+  const item = { gross: 12300, deposit: 20000, paidAt: 1, collectedAt: 2 };
+  const events = [
+    { kind: "advance", amount: 6150 },
+    { kind: "refund", amount: 10000 },
+    { kind: "compensation", amount: 3850 },
+    { kind: "supplement", amount: 6150 },
+  ];
+  const a = rentalAccount(item, events, true);
+  assert.deepEqual(
+    [a.prepaid, a.final, a.finalVat, a.advanceVat, a.open, a.supplementVat],
+    [true, 6150, 1150, 1150, 0, 1150],
+  );
+  assert.equal(rentalAccount(item, events, false).finalVat, null);
+  assert.equal(
+    rentalAccount(item, [...events, { kind: "refund", amount: 1 }], true),
+    null,
+  );
+  assert.equal(
+    rentalAccount(item, [{ kind: "advance", amount: 12301 }], true),
+    null,
+  );
+  assert.equal(
+    rentalAccount(item, [{ kind: "advance", amount: 12300 }], true).finalVat,
+    0,
+  );
+});
+
+test("gift cards: split payment, purpose, partial use, expiry, reservations and refunds", () => {
+  const card = {
+    status: "active",
+    current_balance_eur: 10,
+    reserved_balance_eur: 2,
+  };
+  assert.ok(canUseGiftCard(card, 8));
+  assert.ok(!canUseGiftCard(card, 9));
+  assert.ok(!canUseGiftCard({ ...card, expired: 1 }, 1));
+  assert.ok(!canUseGiftCard({ ...card, expires_at: "2020-01-01" }, 1));
+  const expired = {
+    initial: 5000,
+    amount: 5000,
+    balance: 2300,
+    expired: 1,
+    cardStatus: "active",
+  };
+  assert.equal(cardState(expired), "cardReview");
+  assert.equal(
+    cardState({ ...expired, review: { treatment: "VFU" } }),
+    "cardReview",
+  );
+  const vfm = { ...expired, review: { treatment: "VFM" } };
+  assert.equal(cardState(vfm), "cardExpiry");
+  assert.equal(cardState({ ...vfm, reserved: 100 }), "cardReview");
+  assert.equal(cardState({ ...vfm, refunded: 1 }), "cardRefund");
+  for (const treatment of ["VFM", "VFU", "review"]) {
+    const order = {
+      ...pt,
+      giftCard: 5000,
+      cards: [{ amount: 5000, treatment }],
+    };
+    assert.equal(
+      prepareOperation(order, [sale], []).rows[0].vat,
+      treatment === "VFM" ? 2300 : null,
+    );
+  }
+});
+
+const port = Number(process.env.AKF_TEST_DB_PORT);
+test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
+  const database = "akf_ops_test_" + randomBytes(8).toString("hex");
+  const cfg = {
+    host: "127.0.0.1",
+    port,
+    user: "root",
+    password: process.env.AKF_TEST_DB_PASSWORD,
+  };
+  const root = await mysql.createConnection(cfg);
+  await root.query("CREATE DATABASE " + database);
+  const pool = mysql.createPool({
+    ...cfg,
+    database,
+    multipleStatements: true,
+    decimalNumbers: true,
+  });
+  t.after(async () => {
+    await pool.end();
+    await root.query("DROP DATABASE " + database);
+    await root.end();
+  });
+  t.mock.method(db, "getConnection", () => pool.getConnection());
+  t.mock.method(db, "execute", (...args) => pool.execute(...args));
+  await pool.query(`
+    CREATE TABLE users (id BIGINT UNSIGNED PRIMARY KEY);
+    INSERT INTO users VALUES (1);
+    CREATE TABLE categories(id INT PRIMARY KEY,name_pt TEXT);
+    CREATE TABLE delivery_countries(country_code CHAR(2));
+    INSERT INTO delivery_countries VALUES ('PT'),('AO'),('ES');
+    INSERT INTO categories VALUES (1,'Calçado');
+    CREATE TABLE products(id INT PRIMARY KEY,category_id INT);
+    INSERT INTO products VALUES(1,1);
+    CREATE TABLE orders(id INT PRIMARY KEY,order_number TEXT,status TEXT,payment_status TEXT,
+      fulfillment_type TEXT,branch_id INT, shipping_country_code CHAR(2),shipping_postal_code TEXT,
+      paid_at DATETIME,shipping_total_eur DECIMAL(12,2),discount_total_eur INT,refunded_total_eur INT,paid_total_eur INT,total_eur INT);
+    INSERT INTO orders VALUES (1,'PT1','paid','paid','delivery',NULL,'PT','1000-001','2027-01-02',0,0,0,323,323),
+      (2,'AO2','paid','paid','delivery',NULL,'AO',NULL,'2027-01-02',0,0,0,123,123);
+    CREATE TABLE branches(id INT,postal_code TEXT,country_code CHAR(2));
+    CREATE TABLE order_billing(order_id INT,vat TEXT);
+    CREATE TABLE moloni_order_invoices(company_id INT,order_id INT,phase TEXT);
+    CREATE TABLE order_items(id BIGINT UNSIGNED PRIMARY KEY,order_id INT,product_id INT,product_name TEXT,
+      item_type TEXT,condition_type TEXT,resell_to_company INT,line_total_eur INT,rental_deposit_eur INT,
+      rental_status TEXT,rental_days INT,rental_start_date DATE,rental_end_date DATE,
+      rental_price_per_day_eur INT,quantity INT,rental_picked_up_at DATETIME);
+    INSERT INTO order_items VALUES (1,1,1,'Rental','rental','new',0,323,200,'returned',1,'2027-01-03','2027-01-04',123,1,'2027-01-03'),
+      (2,2,1,'Article','purchase','new',0,123,0,NULL,NULL,NULL,NULL,NULL,1,NULL);
+    CREATE TABLE payments(id INT PRIMARY KEY,purpose TEXT,method TEXT,order_id INT,status TEXT,amount_eur INT,gift_card_id INT);
+    INSERT INTO payments VALUES (1,'gift_card_purchase','stripe',NULL,'succeeded',50,7),
+      (2,'order','gift_card',2,'succeeded',25,7);
+    CREATE TABLE stripe_payment_refunds(payment_id INT,failed_at DATETIME);
+    CREATE TABLE moloni_fiscal_settings(company_id INT PRIMARY KEY,revision INT,catalog JSON);
+    INSERT INTO moloni_fiscal_settings VALUES(1,2,'{"zone":"PT","vat":[{"id":1,"value":23}],"exemptions":[{"code":"M13"}]}');
+    CREATE TABLE schema_migrations(version VARCHAR(60) PRIMARY KEY);
+  `);
+  const sql = await readFile(
+    new URL("../migrations/commercial_020.sql", import.meta.url),
+    "utf8",
+  );
+  await pool.query(sql);
+  await pool.query(sql);
+  await t.test(
+    "draft is scoped to the current revision, does not overwrite approvals, flags absent codes",
+    async () => {
+      const draft = await readOperationRules(1);
+      assert.equal(draft.reasons.length, Object.keys(reasons).length);
+      assert.deepEqual(
+        draft.reasons.filter((r) => r.available).map((r) => r.code),
+        ["M13"],
+      );
+      draft.rules.rental = {
+        document: "FT",
+        moloni: "vat:1",
+        saft: "",
+        reason: "example",
+      };
+      draft.categoryRates = [
+        {
+          country: "ES",
+          categoryId: 1,
+          kind: "sale",
+          bps: 2100,
+          evidence: "simulated",
+        },
+      ];
+      assert.ok((await saveOperationRules(1, 1, draft)).version > 0);
+      assert.deepEqual(
+        (await readOperationRules(1)).categoryRates,
+        draft.categoryRates,
+      );
+      assert.equal(await saveOperationRules(1, 1, draft), false);
+      assert.equal((await readOperationRules(1)).revision, 2);
+    },
+  );
+  await t.test(
+    "concurrent refunds, duplicate evidence and excessive retention cannot overdraw a deposit",
+    async () => {
+      const save = (data) =>
+        registerEntry(1, 1, {
+          itemId: 1,
+          version: 0,
+          kind: "refund",
+          amount: 15000,
+          reason: "test refund",
+          reference: "R1",
+          ...data,
+        });
+      assert.deepEqual(
+        (await Promise.all([save({}), save({ reference: "R2" })])).sort(),
+        [false, true],
+      );
+      const rental = async () =>
+        (await listOperations(1, 1, "PT1")).items[0].rows[0].account;
+      const a = await rental();
+      assert.equal(a.open, 5000);
+      assert.equal(
+        await save({
+          version: 1,
+          reference: a.entries[0].reference,
+          amount: 5000,
+        }),
+        false,
+      );
+      assert.equal(
+        await save({
+          version: 1,
+          kind: "compensation",
+          reference: "C1",
+          amount: 5001,
+        }),
+        false,
+      );
+      assert.ok(
+        await save({
+          version: 1,
+          kind: "compensation",
+          reference: "C1",
+          amount: 5000,
+        }),
+      );
+      assert.ok(
+        await save({
+          version: 2,
+          kind: "advance",
+          reference: "A1",
+          amount: 6150,
+        }),
+      );
+      const b = await rental();
+      assert.deepEqual([b.finalVat, b.final, b.open], [1150, 6150, 0]);
+    },
+  );
+  await t.test(
+    "proposals check actual country and evidence, link redemptions, and expire on revision change",
+    async () => {
+      const offer = (data) =>
+        proposeTreatment(1, 1, {
+          subject: "item",
+          target: 2,
+          treatment: "M05",
+          destination: "AO",
+          reason: "test export",
+          evidence: "Doc 1",
+          revision: 2,
+          version: 0,
+          ...data,
+        });
+      const read = async () => (await listOperations(1, 1, "AO2")).items[0];
+      assert.equal((await read()).cards[0].treatment, "review");
+      for (const invalid of [
+        { destination: "PT" },
+        { treatment: "M13" },
+        { treatment: "M16" },
+        { evidence: "  " },
+        { revision: 3 },
+        { subject: "voucher", target: 1 },
+      ]) {
+        assert.equal(await offer(invalid), false);
+      }
+      assert.ok(await offer({}));
+      assert.equal(await offer({}), false);
+      assert.ok(
+        await offer({ subject: "voucher", target: 1, treatment: "VFM" }),
+      );
+      const order = await read();
+      assert.equal(order.rows[0].review.treatment, "M05");
+      assert.equal(order.rows[0].category, "Calçado");
+      assert.deepEqual(order.cards, [{ amount: 2500, treatment: "VFM" }]);
+      await pool.query(
+        "INSERT INTO moloni_order_invoices VALUES (1,2,'creating')",
+      );
+      assert.equal(await offer({ version: order.rows[0].review.id }), false);
+      assert.deepEqual((await read()).rows[0].choices, []);
+      await pool.query("UPDATE moloni_fiscal_settings SET revision=3");
+      assert.equal((await read()).cards[0].treatment, "review");
+      assert.equal((await readOperationRules(1)).stale, true);
+    },
+  );
+});

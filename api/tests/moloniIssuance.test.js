@@ -97,12 +97,12 @@ test("a draft with an early, missing or invalid issue date cannot be finalized o
   assert.doesNotThrow(() => verify("2027-01-01T00:00:00Z"));
 });
 
-function preparePT({ order, billing, condition = "new", zone = "PT", rules, mode = "draft" } = {}) {
+function preparePT({ order, billing, condition = "new", zone = "PT", rules, mode = "draft", items, paid, evidence = true } = {}) {
   const rows = [
     [{
       payment_status: "paid", status: "paid", paidAt: midnight, total_eur: 123,
       paid_total_eur: 123, subtotal_eur: 123, shipping_total_eur: 0,
-      fulfillment_type: "delivery", shipping_country_code: "PT", ...order,
+      fulfillment_type: "delivery", shipping_country_code: "PT", postalCode:"1000-001", ...order,
     }],
     [{
       revision: 3, savedAt: midnight,
@@ -117,11 +117,12 @@ function preparePT({ order, billing, condition = "new", zone = "PT", rules, mode
       },
     }],
     billing ? [billing] : [],
-    [{
-      product_name: "AK", variantId: 5, item_type: "purchase", condition_type: condition,
+    items ?? [{
+      id:4, product_name: "AK", variantId: 5, item_type: "purchase", condition_type: condition,
       qty: 1, total: 123, price: 123, remoteId: 3,
     }],
-    [{ method: "stripe", amount: 123 }],
+    ...(condition==="second_hand" || items?.some(i=>i.condition_type==="second_hand") ? [evidence?[{id:4,cost:3000}]:[]]:[]),
+    paid ?? [{ method: "stripe", amount: 123 }],
   ];
   return receiptPlan({ execute: async () => [rows.shift()] }, { ...job, mode });
 }
@@ -150,6 +151,8 @@ test("PT scope rejects foreign or unknown destinations, including legacy AO rule
   ]) await assert.rejects(preparePT({ order }), /destination/);
   await assert.rejects(preparePT({ zone: "AO" }), /destination/);
   await assert.rejects(preparePT({ billing: { country: "AO", customerId: 8 } }), /destination/);
+  for(const postalCode of [null,"9000-001","123"])
+    await assert.rejects(preparePT({ order:{postalCode} }), /destination/);
   assert.equal(network.mock.callCount(), 0);
 });
 
@@ -161,11 +164,49 @@ test("PT mappings refuse an unexpected VAT rate or exemption, and never issue M1
   assert.equal(data.products[0].exemptionReason, "M13");
   assert.deepEqual(data.products[0].taxes, []);
   assert.equal(data.products[0].price, 123);
+  await assert.rejects(preparePT({condition,evidence:false}),/operationsReview/);
   await assert.rejects(preparePT({ condition, mode: "issue" }), /specialCase/);
   await assert.rejects(preparePT({ condition: "unknown" }), /specialCase/);
+  await assert.rejects(preparePT({mode:"issue",items:[{id:4,underReview:1,total:123}]}),/operationsReview/);
   await assert.rejects(preparePT({ rules: { "PT.sale": "vat:4" } }), /taxRule/);
   await assert.rejects(preparePT({ condition, rules: { "PT.second_hand": "exempt:M99" } }), /taxRule/);
   assert.equal(network.mock.callCount(), 0);
+});
+
+test("mixed shipping uses the underlying regimes and never inherits an unrelated flat rate", async (t) => {
+  const network = setup(t, midnight);
+  process.env.MOLONI_SHIPPING_PRODUCT_ID="11";
+  const args = {
+    order:{postalCode:"1000-001",shipping_total_eur:3,subtotal_eur:120},
+    billing:{country:"PT",customerId:8},
+    rules:{"PT.shipping":"vat:4"},
+    items:["new","second_hand"].map((condition_type,k)=>({
+      id:k+3,product_name:"Test",variantId:k+3,remoteId:k+5,item_type:"purchase",
+      condition_type,qty:1,price:k?40:80,total:k?40:80,
+    })),
+  };
+  const {data}=await preparePT(args);
+  assert.equal(data.products.length,4);
+  assert.equal(data.products[2].taxes[0].value,23);
+  assert.equal(Math.round(data.products[2].price*123),200);
+  assert.equal(data.products[3].exemptionReason,"M13");
+  assert.equal(data.products[3].price,1);
+  await assert.rejects(preparePT({...args,mode:"issue"}),/operationsReview/);
+  await assert.rejects(preparePT({...args,order:{...args.order,postalCode:"9000-001"}}),/destination/);
+  assert.equal(network.mock.callCount(),0);
+});
+
+test("legacy approval cannot turn a deposit, advance, gift or voucher into an ordinary receipt",async t=>{
+  const network=setup(t,midnight);
+  const args={mode:"issue",billing:{country:"PT",customerId:8},
+    rules:{"payments.gift_card":"2","PT.deposit":"exempt:M99","PT.rental":"vat:1"}};
+  await assert.rejects(preparePT({...args,paid:[{method:"gift_card",amount:23},{method:"stripe",amount:100}]}),/operationsReview/);
+  await assert.rejects(preparePT({...args,order:{resell_to_company:1},items:[{resell_to_company:1,total:123}]}),/operationsReview/);
+  const rental={item_type:"rental",rental_status:"reserved",qty:1,rental_days:1,duration:1,
+    rental_price_per_day_eur:100,price:100,total:123,rental_deposit_eur:23,startDate:"2027-01-03",endDate:"2027-01-04"};
+  for(const mode of ["issue","draft"])
+    await assert.rejects(preparePT({...args,order:{postalCode:"1000-001"},mode,items:[rental]}),/operationsReview/);
+  assert.equal(network.mock.callCount(),0);
 });
 
 test("the generic customer cannot replace a missing billing link and must be anonymous, active, default and Portuguese", async (t) => {

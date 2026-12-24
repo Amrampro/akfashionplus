@@ -105,6 +105,27 @@ export async function coveredByOpeningReview(connection, variantId) {
   return checks.get(variantId)?.blockers.length === 0;
 }
 
+// For a sale, check the exact lots consumed, not the current stock of the SKU.
+// Missing allocations, even one unreviewed unit, or a return require review.
+export async function saleMarginEvidence(connection, ids) {
+  if (!ids.length) return new Map();
+  const [rows] = await connection.execute(
+    `SELECT i.id,ROUND(SUM(a.quantity*a.unit_cost_eur)*100) AS cost
+     FROM order_items i JOIN sale_cost_allocations a ON a.order_item_id=i.id
+     JOIN stock_lots l ON a.lot_id=l.id AND l.product_variant_id=i.product_variant_id
+     JOIN opening_lot_reviews r ON r.lot_id=l.id
+     JOIN commercial_documents d ON d.id=r.document_id AND d.lot_id=l.id AND d.document_type='evidence'
+     JOIN commercial_document_files f ON f.document_id=d.id
+     WHERE i.id IN (${ids.map(()=>"?").join(",")}) AND i.item_type='purchase' AND i.condition_type='second_hand'
+       AND l.source='opening' AND a.returned_quantity=0 AND r.review_status='m13'
+       AND r.reviewed_by IS NOT NULL AND r.reviewed_at IS NOT NULL AND r.acquisition_country='PT'
+       AND r.seller_status IN ('private','margin_dealer') AND r.acquired_on<=DATE(l.received_at)
+       AND r.unit_price_eur>0 AND l.unit_cost_eur=r.unit_price_eur AND a.unit_cost_eur=r.unit_price_eur
+       AND OCTET_LENGTH(f.content)>0 AND d.sha256=SHA2(f.content,256)
+     GROUP BY i.id,i.quantity HAVING SUM(a.quantity)=i.quantity`,ids);
+  return new Map(rows.map(row=>[row.id,Number(row.cost)]));
+}
+
 // Lock in the same order as fulfillment. Do not touch reservations, movements,
 // historical sale allocations or the original receipt date.
 async function lockLot(c, id, data) {

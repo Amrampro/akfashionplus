@@ -143,7 +143,7 @@ async function applyGiftCardsToOrder({
       );
     }
 
-    if (card.status !== "active") {
+    if (card.status !== "active" || card.expired) {
       throw Object.assign(new Error("Cette carte cadeau n'est pas active"), {
         status: 422,
       });

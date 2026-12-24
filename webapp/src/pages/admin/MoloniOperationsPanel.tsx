@@ -1,0 +1,921 @@
+import { useContext, useState } from "react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  RefreshCw,
+  Save,
+  Search,
+  Plus,
+  Trash2,
+} from "lucide-react";
+import { LanguageContext } from "../../contexts/LanguageContext";
+import { useAdminData } from "../../hooks/useAdminData";
+import { post, put } from "../../services/api";
+
+type Props = { companyId: number | null; setLocked: (locked: boolean) => void };
+type Mapping = {
+  document: string;
+  reason: string;
+  moloni: string;
+  saft: string;
+};
+type Rules = Record<string, Mapping>;
+type Rate = {
+  country: string;
+  categoryId: number;
+  kind: string;
+  bps: number;
+  evidence: string;
+};
+export type Draft = {
+  companyId: number;
+  revision: number;
+  version: number;
+  stale: boolean;
+  categories: { id: number; name: string }[];
+  countries: string[];
+  categoryRates: Rate[];
+  reasons: { code: string; law: string; group: string; available: boolean }[];
+  operations: Record<string, string>;
+  rates: { name: string; id: number }[];
+  rules: Rules;
+};
+type Entry = {
+  kind: string;
+  amount: number;
+  reason: string;
+  reference: string;
+  recordedAt: number;
+};
+type Account = {
+  open: number;
+  advance: number;
+  final: number;
+  advanceVat: number | null;
+  finalVat: number | null;
+  supplementVat: number | null;
+  prepaid: boolean;
+  entries: Entry[];
+};
+type Line = {
+  kind: string;
+  gross: number;
+  vat: number | null;
+  rate: number | null;
+};
+export type Review = {
+  id: number;
+  treatment: string;
+  reason: string;
+  evidence: string;
+  revision: number;
+  destination?: string;
+};
+type Item = Line & {
+  id: number;
+  name: string;
+  deposit: number;
+  account?: Account;
+  category?: string;
+  choices: string[];
+  m13: boolean;
+  review?: Review;
+  margin?: number;
+};
+type Order = {
+  id: number;
+  reference: string;
+  paidAt: number;
+  total: number;
+  continental: boolean;
+  review: boolean;
+  country: string;
+  market: string;
+  cards: { amount: number; treatment: string }[];
+  giftCard: number;
+  rows: Item[];
+  shipping: Line[];
+  shippingTotal: number;
+};
+type List = { companyId: number; items: Order[]; more: boolean };
+const base = "/moloni/operations";
+const fields = ["document", "reason", "moloni", "saft"] as const;
+const empty = { document: "", reason: "", moloni: "", saft: "" };
+
+function useLabels() {
+  const { t, language } = useContext(LanguageContext);
+  const locale = language === "pt" ? "pt-PT" : language;
+  const formatter = new Intl.NumberFormat(locale, {
+    style: "currency",
+    currency: "EUR",
+  });
+  const dates = new Intl.DateTimeFormat(locale, {
+    dateStyle: "short",
+    timeStyle: "short",
+    timeZone: "Europe/Lisbon",
+  });
+  return {
+    t,
+    label: (key: string) => t["moloni.ops." + key],
+    percent: (bps: number) => (bps / 100).toLocaleString(locale) + " %",
+    money: (n: number) => formatter.format(n / 100),
+    date: (n: number) => dates.format(n),
+  };
+}
+
+export function TaxReview({
+  companyId,
+  setLocked,
+  target,
+  subject,
+  draft,
+  choices,
+  previous,
+  country,
+  disabled,
+  refresh,
+}: Props & {
+  refresh: () => void;
+  target: number;
+  subject: "item" | "voucher";
+  draft?: Draft;
+  choices: string[];
+  previous?: Review;
+  country?: string;
+  disabled: boolean;
+}) {
+  const { label, t } = useLabels();
+  const [open, setOpen] = useState(false);
+  const [failure, setFailure] = useState("");
+  const [busy, setBusy] = useState(false);
+  const current = previous;
+  function toggle(value: boolean) {
+    setLocked(value);
+    setOpen(value);
+    setFailure("");
+  }
+  async function submit(form: HTMLFormElement) {
+    if (busy || !draft || companyId !== draft.companyId) return;
+    const body = Object.fromEntries(new FormData(form));
+    if (!window.confirm(label("confirmReview"))) return;
+    setBusy(true);
+    try {
+      await post<Review>(base + "/reviews", {
+        ...body,
+        companyId,
+        target,
+        subject,
+        version: current?.id ?? 0,
+        revision: draft.revision,
+        destination: country,
+      });
+      toggle(false);
+      refresh();
+    } catch (e) {
+      setFailure(e instanceof Error ? e.message : "moloni.unavailable");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="op-review">
+      {current && (
+        <small>
+          {label("proposed")} · {current.treatment} · {current.evidence} ·{" "}
+          {current.reason}
+          {(current.revision !== draft?.revision ||
+            (country && country !== current.destination)) &&
+            " · " + label("check")}
+          {subject === "voucher" &&
+            " · " + label(current.treatment === "VFU" ? "atIssue" : "deferred")}
+        </small>
+      )}
+      {!open &&
+        draft &&
+        draft.companyId === companyId &&
+        choices.length > 0 && (
+          <button
+            type="button"
+            className="op-propose"
+            disabled={disabled}
+            onClick={() => toggle(true)}
+          >
+            {label("proposal")}
+          </button>
+        )}
+      {open && draft && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submit(e.currentTarget);
+          }}
+        >
+          <div className="moloni-fields">
+            <label>
+              {label("treatment")}
+              <select required disabled={busy} name="treatment" defaultValue="">
+                <option value="">{t["moloni.fiscal.unset"]}</option>
+                {subject === "voucher"
+                  ? choices.map((k) => (
+                      <option key={k} value={k}>
+                        {label(k)}
+                      </option>
+                    ))
+                  : draft.reasons
+                      .filter((r) => choices.includes(r.code))
+                      .map((r) => (
+                        <option key={r.code} value={r.code}>
+                          {r.code} · {label(r.group)} · {r.law}
+                          {!r.available ? " · " + label("missing") : ""}
+                        </option>
+                      ))}
+              </select>
+            </label>
+            <label>
+              {label("evidence")}
+              <input
+                name="evidence"
+                required
+                minLength={2}
+                maxLength={160}
+                disabled={busy}
+              />
+            </label>
+            <label>
+              {label("reason")}
+              <input
+                name="reason"
+                required
+                minLength={3}
+                maxLength={500}
+                disabled={busy}
+              />
+            </label>
+          </div>
+          <p>{label(subject === "voucher" ? "vfm" : "conditions")}</p>
+          {failure && (
+            <p role="alert">{t[failure] || t["moloni.unavailable"]}</p>
+          )}
+          <div className="supplier-actions">
+            <button type="button" onClick={() => toggle(false)} disabled={busy}>
+              {t["moloni.purchase.close"]}
+            </button>
+            <button disabled={busy} type="submit">
+              <Save size={16} />
+              {t["moloni.fiscal.save"]}
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
+
+function RateGrid({
+  data,
+  rows,
+  update,
+  busy,
+}: {
+  data: Draft;
+  rows: Rate[];
+  update: (rows: Rate[]) => void;
+  busy: boolean;
+}) {
+  const { label, percent } = useLabels();
+  const [invalid, setInvalid] = useState(false);
+  return (
+    <details>
+      <summary>
+        {label("grid")} ({rows.length})
+      </summary>
+      <p>{label("scope")}</p>
+      {rows.map((r, index) => (
+        <div className="op-row" key={index}>
+          <b>
+            {r.country} ·{" "}
+            {data.categories.find((c) => c.id === r.categoryId)?.name ??
+              r.categoryId}{" "}
+            · {label(r.kind)}
+          </b>
+          <span>
+            {percent(r.bps)} · {r.evidence}
+          </span>
+          <button
+            type="button"
+            disabled={busy}
+            title={label("remove")}
+            aria-label={label("remove")}
+            onClick={() => update(rows.filter((_, i) => i !== index))}
+          >
+            <Trash2 size={16} />
+          </button>
+        </div>
+      ))}
+      <form
+        className="moloni-fields"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const form = event.currentTarget;
+          const f = new FormData(form);
+          const row = {
+            country: String(f.get("country")),
+            categoryId: Number(f.get("category")),
+            kind: String(f.get("kind")),
+            evidence: String(f.get("evidence")).trim(),
+            bps: Math.round(Number(f.get("rate")) * 100),
+          };
+          if (
+            row.evidence.length < 2 ||
+            (row.country === "PT" && row.bps !== 2300) ||
+            rows.some(
+              (r) =>
+                r.country === row.country &&
+                r.categoryId === row.categoryId &&
+                r.kind === row.kind,
+            )
+          ) {
+            setInvalid(true);
+            return;
+          }
+          update([...rows, row]);
+          setInvalid(false);
+          form.reset();
+        }}
+      >
+        <label>
+          {label("country")}
+          <select name="country" required defaultValue="">
+            <option value="" disabled />
+            {data.countries.map((k) => (
+              <option key={k}>{k}</option>
+            ))}
+          </select>
+        </label>
+        <label>
+          {label("category")}
+          <select name="category" required defaultValue="">
+            <option value="" disabled />
+            {data.categories.map((c) => (
+              <option value={c.id} key={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          {label("operation")}
+          <select name="kind">
+            {["sale", "rental"].map((k) => (
+              <option key={k} value={k}>
+                {label(k)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          {label("rate")} (%)
+          <input
+            type="number"
+            step="0.01"
+            min="0.01"
+            max="100"
+            required
+            name="rate"
+          />
+        </label>
+        <label>
+          {label("evidence")}
+          <input name="evidence" required minLength={2} maxLength={160} />
+        </label>
+        <button disabled={busy} title={label("add")} aria-label={label("add")}>
+          <Plus size={16} />
+        </button>
+        {invalid && <p role="alert">{label("duplicate")}</p>}
+      </form>
+    </details>
+  );
+}
+
+function DraftRules({ companyId, setLocked }: Props) {
+  const { t, label } = useLabels();
+  const [version, setVersion] = useState(0);
+  const { data, error } = useAdminData<Draft>(base + "/rules", version);
+  const [changes, setChanges] = useState<Rules>();
+  const [rates, setRates] = useState<Rate[]>();
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const draft = changes ?? data?.rules ?? {};
+  function reset() {
+    setLocked(false);
+    setChanges(undefined);
+    setRates(undefined);
+    setVersion((v) => v + 1);
+  }
+  async function save() {
+    if (!data || busy || !changes || companyId !== data.companyId) return;
+    setBusy(true);
+    try {
+      await put(base + "/rules", {
+        companyId,
+        revision: data.revision,
+        version: data.version,
+        rules: changes,
+        categoryRates: rates ?? data.categoryRates,
+      });
+      setNotice("moloni.ops.saved");
+      reset();
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : "moloni.unavailable");
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (error || (data && companyId !== data.companyId))
+    return <p role="alert">{t[error || "moloni.mismatch"]}</p>;
+  if (!data) return <p>{t["moloni.loading"]}</p>;
+  return (
+    <section className="admin-panel op-review">
+      <h3>{label("rules")}</h3>
+      <p>{label("pending")}</p>
+      <p>
+        {label("rates")} :{" "}
+        {data.rates.map((r) => r.name + " #" + r.id).join(", ") ||
+          label("review")}
+      </p>
+      <details>
+        <summary>
+          {label("catalogue")} ({data.reasons.length})
+        </summary>
+        <p>{label("conditions")}</p>
+        {data.reasons.map((r) => (
+          <div key={r.code} className="op-row">
+            <b>
+              {r.code} · {label(r.group)}
+            </b>
+            <span>{r.law}</span>
+            <span>{label(r.available ? "present" : "missing")}</span>
+          </div>
+        ))}
+      </details>
+      {data.stale && <p role="alert">{t["moloni.fiscal.stale"]}</p>}
+      <RateGrid
+        data={data}
+        busy={busy}
+        rows={rates ?? data.categoryRates}
+        update={(rows) => {
+          setRates(rows);
+          setChanges(draft);
+          setLocked(true);
+          setNotice("");
+        }}
+      />
+      {Object.entries(data.operations).map(([key, treatment]) => {
+        const row = draft[key] ?? empty;
+        return (
+          <details key={key}>
+            <summary>
+              {label(key)} · {label(treatment)}
+            </summary>
+            <div className="moloni-fields">
+              {fields.map((field) => (
+                <label key={field}>
+                  {label(field)}
+                  <input
+                    maxLength={
+                      { document: 90, reason: 300, moloni: 60, saft: 30 }[field]
+                    }
+                    disabled={busy}
+                    value={row[field]}
+                    onChange={(event) => {
+                      setChanges({
+                        ...draft,
+                        [key]: { ...row, [field]: event.target.value },
+                      });
+                      setLocked(true);
+                      setNotice("");
+                    }}
+                  />
+                </label>
+              ))}
+            </div>
+          </details>
+        );
+      })}
+      {notice && <p role="status">{t[notice] || t["moloni.unavailable"]}</p>}
+      <div className="supplier-actions">
+        <button
+          disabled={busy || !changes}
+          onClick={() => {
+            setNotice("");
+            reset();
+          }}
+        >
+          {t["moloni.fiscal.discard"]}
+        </button>
+        <button disabled={busy || !changes} onClick={save}>
+          <Save size={16} />
+          {t["moloni.fiscal.save"]}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function Rental({
+  item,
+  account,
+  companyId,
+  setLocked,
+  refresh,
+  editable,
+}: Props & {
+  item: Item;
+  account: Account;
+  refresh: () => void;
+  editable: boolean;
+}) {
+  const { t, money, label, date } = useLabels();
+  const [kind, setKind] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const options = [
+    ...(account.prepaid && account.final > 0 ? ["advance"] : []),
+    ...(account.open > 0 ? ["refund", "compensation", "supplement"] : []),
+  ];
+  async function submit(form: HTMLFormElement) {
+    if (busy || !kind) return;
+    const input = new FormData(form);
+    const raw = String(input.get("amount")).trim();
+    const [units, fraction = ""] = raw.split(/[.,]/);
+    const amount = Number(units) * 100 + Number(fraction.padEnd(2, "0"));
+    if (
+      !/^\d{1,10}([.,]\d{1,2})?$/.test(raw) ||
+      amount <= 0 ||
+      amount > (kind === "advance" ? account.final : account.open)
+    ) {
+      setError("moloni.ops.conflict");
+      return;
+    }
+    const reference = String(input.get("reference")).trim();
+    if (
+      !window.confirm(
+        [
+          item.name,
+          label(kind),
+          money(amount),
+          reference,
+          label("confirm"),
+        ].join("\n"),
+      )
+    )
+      return;
+    setBusy(true);
+    try {
+      await post(base + "/entries", {
+        companyId,
+        itemId: item.id,
+        kind,
+        amount,
+        reference,
+        reason: input.get("reason"),
+        version: account.entries.length,
+      });
+      setLocked(false);
+      refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "moloni.unavailable");
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="op-rental">
+      {account.prepaid && !account.advance && <p>{label("needsAdvance")}</p>}
+      {account.prepaid && (
+        <div>
+          {label("advance")} : {money(account.advance)}
+          {account.advanceVat != null &&
+            " · " + label("vat") + " " + money(account.advanceVat)}
+        </div>
+      )}
+      <div>
+        {label("final")} : {money(account.final)}
+        {account.finalVat != null &&
+          " · " + label("vat") + " " + money(account.finalVat)}
+      </div>
+      {item.deposit > 0 && (
+        <div>
+          {label("deposit")} : {money(item.deposit)} ·{" "}
+          <b>
+            {account.open
+              ? label("open") + " " + money(account.open)
+              : label("closed")}
+          </b>
+          {!!account.supplementVat &&
+            " · " + label("supplementVat") + " " + money(account.supplementVat)}
+        </div>
+      )}
+      {account.entries.map((e) => (
+        <p key={e.reference}>
+          {date(e.recordedAt)} · {label(e.kind)} · {money(e.amount)} ·{" "}
+          {e.reference} · {e.reason}
+        </p>
+      ))}
+      {options.length > 0 && !kind && (
+        <button
+          disabled={!editable}
+          onClick={() => {
+            setKind(options[0]);
+            setLocked(true);
+            setError("");
+          }}
+        >
+          {label("record")}
+        </button>
+      )}
+      {kind && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submit(e.currentTarget);
+          }}
+        >
+          <div className="moloni-fields">
+            <label>
+              {label("operation")}
+              <select
+                value={kind}
+                disabled={busy}
+                onChange={(e) => setKind(e.target.value)}
+              >
+                {options.map((k) => (
+                  <option key={k} value={k}>
+                    {label(k)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              {label("amount")} (€)
+              <input
+                required
+                inputMode="decimal"
+                name="amount"
+                disabled={busy}
+              />
+            </label>
+            <label>
+              {label("reference")}
+              <input
+                name="reference"
+                required
+                minLength={2}
+                maxLength={100}
+                disabled={busy}
+              />
+            </label>
+            <label>
+              {label("justification")}
+              <input
+                name="reason"
+                required
+                minLength={3}
+                maxLength={500}
+                disabled={busy}
+              />
+            </label>
+          </div>
+          {error && <p role="alert">{t[error] || t["moloni.unavailable"]}</p>}
+          <div className="supplier-actions">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setKind("");
+                setLocked(false);
+              }}
+            >
+              {t["moloni.purchase.close"]}
+            </button>
+            <button disabled={busy}>
+              <Save size={16} />
+              {label("record")}
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
+
+export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
+  const { t, label, money, date, percent } = useLabels();
+  const [tab, setTab] = useState("orders");
+  const [editing, setEditing] = useState(false);
+  const [version, setVersion] = useState(0);
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState("");
+  const lock = (value: boolean) => {
+    setEditing(value);
+    setLocked(value);
+  };
+  const { data, error } = useAdminData<List>(
+    tab === "orders"
+      ? base + "?page=" + page + "&search=" + encodeURIComponent(search)
+      : "",
+    version,
+  );
+  const catalog = useAdminData<Draft>(
+    tab === "orders" ? base + "/rules" : "",
+    version,
+  );
+  function refresh() {
+    setVersion((v) => v + 1);
+  }
+  const fiscal = (line: Line) =>
+    line.vat != null && line.rate
+      ? label("rate") + " " + percent(line.rate) + " · " + money(line.vat)
+      : label("review");
+  return (
+    <section className="op-review">
+      <div className="finance-switch">
+        {["orders", "rules"].map((k) => (
+          <button
+            key={k}
+            disabled={editing}
+            aria-pressed={tab === k}
+            onClick={() => setTab(k)}
+          >
+            {label(k)}
+          </button>
+        ))}
+      </div>
+      {tab === "rules" ? (
+        <DraftRules companyId={companyId} setLocked={lock} />
+      ) : (
+        <>
+          <p className="moloni-message">{label("preview")}</p>
+          {catalog.error && (
+            <p role="alert">{t[catalog.error] || t["moloni.unavailable"]}</p>
+          )}
+          <form
+            className="supplier-actions"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (editing) return;
+              setSearch(
+                String(new FormData(e.currentTarget).get("search")).trim(),
+              );
+              setPage(1);
+              refresh();
+            }}
+          >
+            <input
+              aria-label={label("search")}
+              name="search"
+              maxLength={80}
+              placeholder={label("search")}
+              disabled={editing}
+            />
+            <button
+              disabled={editing}
+              title={label("search")}
+              aria-label={label("search")}
+            >
+              <Search size={16} />
+            </button>
+            <button
+              disabled={editing}
+              type="button"
+              onClick={refresh}
+              title={t["inventory.refresh"]}
+              aria-label={t["inventory.refresh"]}
+            >
+              <RefreshCw size={16} />
+            </button>
+          </form>
+          {error || (data && data.companyId !== companyId) ? (
+            <p role="alert">{t[error || "moloni.mismatch"]}</p>
+          ) : !data ? (
+            <p>{t["moloni.loading"]}</p>
+          ) : data.items.length === 0 ? (
+            <p>{t["moloni.special.empty"]}</p>
+          ) : (
+            data.items.map((order) => (
+              <article key={order.id} className="admin-panel">
+                <div className="moloni-meta">
+                  <strong>
+                    {order.reference} · {order.country} · {label(order.market)}{" "}
+                    · {money(order.total)}
+                  </strong>
+                  {!!order.paidAt && <span>{date(order.paidAt)}</span>}
+                </div>
+                {!order.continental && (
+                  <p>
+                    {label(
+                      order.market === "domestic" ? "territory" : "conditions",
+                    )}
+                  </p>
+                )}
+                {order.review && <p>{label("check")}</p>}
+                {order.rows.map((item) => (
+                  <div key={item.id}>
+                    <div className="op-row">
+                      <b>
+                        {label(item.kind)} · {item.name}
+                        {item.category && " · " + item.category}
+                      </b>
+                      <span>{money(item.gross)}</span>
+                      <span>{fiscal(item)}</span>
+                    </div>
+                    {item.kind === "second_hand" && (
+                      <small>
+                        {label(item.m13 ? "evidenceOk" : "evidenceMissing")}
+                      </small>
+                    )}
+                    {item.margin != null && (
+                      <p>
+                        {label("grossMargin")} : {money(item.margin)}
+                      </p>
+                    )}
+                    <TaxReview
+                      companyId={companyId}
+                      draft={catalog.data}
+                      setLocked={lock}
+                      refresh={refresh}
+                      subject="item"
+                      target={item.id}
+                      choices={item.choices}
+                      country={order.country}
+                      previous={item.review}
+                      disabled={editing || order.review}
+                    />
+                    {item.account && (
+                      <Rental
+                        companyId={companyId}
+                        setLocked={lock}
+                        item={item}
+                        account={item.account}
+                        editable={
+                          !editing &&
+                          order.continental &&
+                          (!order.review || item.deposit > 0)
+                        }
+                        refresh={refresh}
+                      />
+                    )}
+                  </div>
+                ))}
+                {order.shipping.map((line) => (
+                  <div className="op-row" key={line.kind + ":" + line.rate}>
+                    <b>
+                      {t["moloni.fiscal.shipping"]} · {label(line.kind)}
+                    </b>
+                    <span>{money(line.gross)}</span>
+                    <span>{fiscal(line)}</span>
+                  </div>
+                ))}
+                {order.shippingTotal > 0 && !order.shipping.length && (
+                  <p>
+                    {t["moloni.fiscal.shipping"]} : {money(order.shippingTotal)}{" "}
+                    · {label("review")}
+                  </p>
+                )}
+                {order.cards.map((card, index) => (
+                  <p key={index}>
+                    {label("cardUse")} : {money(card.amount)} ·{" "}
+                    {label(card.treatment)}
+                    {card.treatment !== "review" &&
+                      " · " +
+                        label(
+                          card.treatment === "VFM" ? "underlying" : "atIssue",
+                        )}
+                  </p>
+                ))}
+              </article>
+            ))
+          )}
+          <div className="supplier-actions">
+            <button
+              disabled={editing || page === 1}
+              onClick={() => setPage(page - 1)}
+              title={t["moloni.sync.previous"]}
+              aria-label={t["moloni.sync.previous"]}
+            >
+              <ArrowLeft size={16} />
+            </button>
+            {page}
+            <button
+              disabled={editing || !data?.more}
+              onClick={() => setPage(page + 1)}
+              title={t["moloni.sync.next"]}
+              aria-label={t["moloni.sync.next"]}
+            >
+              <ArrowRight size={16} />
+            </button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}

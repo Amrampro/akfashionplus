@@ -295,7 +295,7 @@ export async function payOrderWithGiftCard(req, res) {
     if (!card || Number(card.owner_user_id) !== Number(req.user.id)) {
       throw Object.assign(new Error("Gift card not found"), { status: 404 });
     }
-    if (card.status !== "active") {
+    if (card.status !== "active" || card.expired) {
       throw Object.assign(new Error("Gift card is not active"), {
         status: 422,
       });

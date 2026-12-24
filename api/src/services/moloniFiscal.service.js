@@ -6,14 +6,6 @@ const documents = {
   RE: "receipt",
   NC: "creditNote",
 };
-const operations = [
-  "sale",
-  "second_hand",
-  "rental",
-  "shipping",
-  "deposit",
-  "gift",
-];
 const validId = (id) => Number.isSafeInteger(id) && id > 0;
 const validText = (s) =>
   typeof s === "string" && s.trim() && s.length <= 512 && !s.includes("apik:");
@@ -120,13 +112,11 @@ function choices(catalog) {
   const methods = new Set(catalog.payments.map((p) => String(p.id)));
   allowed.set("payments.stripe", methods);
   allowed.set("payments.gift_card", methods);
-  const rules = new Set([
-    ...catalog.vat.map((t) => "vat:" + t.id),
-    ...catalog.exemptions.map((r) => "exempt:" + r.code),
-  ]);
-  for (const country of ["PT", "AO"]) {
-    for (const item of operations) allowed.set(country + "." + item, rules);
-  }
+  // Do not assign exemptions by destination, or a flat rate to deposits and shipping.
+  const normal = new Set(catalog.vat.filter(t=>t.value===23).map(t=>"vat:"+t.id));
+  allowed.set("PT.sale", normal);
+  allowed.set("PT.rental", normal);
+  allowed.set("PT.second_hand", new Set(catalog.exemptions.filter(r=>r.code==="M13").map(r=>"exempt:"+r.code)));
   return allowed;
 }
 
