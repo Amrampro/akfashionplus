@@ -123,11 +123,32 @@ type Order = {
   market: string;
   cards: { amount: number; treatment: string }[];
   giftCard: number;
+  stripePaid: number;
   rows: Item[];
   shipping: Line[];
   shippingTotal: number;
 };
 type List = { companyId: number; items: Order[]; more: boolean };
+type Voucher = {
+  id: number;
+  amount: number;
+  reference: string;
+  review?: Review;
+  ledger?: {
+    paidAt: number | null;
+    expiresAt: number | null;
+    used: number;
+    balance: number;
+    reserved: number;
+    available: number;
+    refunded: number;
+    expiryReview: number | null;
+    canPropose: boolean;
+    treatment: string;
+    issues: string[];
+    history: { type: string; at: number; reference: string; amount: number; after: number; stripe: number | null }[];
+  };
+};
 const base = "/moloni/operations";
 const fields = ["document", "reason", "moloni", "saft"] as const;
 const empty = { document: "", reason: "", moloni: "", saft: "" };
@@ -218,7 +239,7 @@ export function TaxReview({
           {(current.revision !== draft?.revision ||
             (country && country !== current.destination)) &&
             " · " + label("check")}
-          {subject === "voucher" &&
+          {subject === "voucher" && current.revision === draft?.revision &&
             " · " + label(current.treatment === "VFU" ? "atIssue" : "deferred")}
         </small>
       )}
@@ -826,10 +847,60 @@ function Rental({
   );
 }
 
-export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
+function VoucherRow({ card, companyId, draft, setLocked, refresh, editing }: Props & {
+  card: Voucher; draft?: Draft; refresh: () => void; editing: boolean;
+}) {
+  const { t, label, date, money } = useLabels();
+  const ledger = card.ledger;
+  return (
+    <article className="admin-panel op-voucher">
+      <div className="moloni-meta">
+        <strong>{card.reference} · {money(Math.round(card.amount * 100))}</strong>
+        {ledger?.paidAt && <span>{date(ledger.paidAt)}</span>}
+        {ledger?.expiresAt && <span>{label("expires")} : {date(ledger.expiresAt)}</span>}
+      </div>
+      {!ledger ? <p>{label("voucherOrigin")}</p> : <>
+        <dl className="op-deposit">
+          {(["used", "balance", "reserved", "available", "refunded"] as const).map((field) => (
+            <div key={field}>
+              <dt>{label("voucher_" + field)}</dt>
+              <dd>{!ledger.canPropose && field === "available" ? label("review") : money(ledger[field])}</dd>
+            </div>
+          ))}
+        </dl>
+        {ledger.issues.map((key) => (
+          <p key={key} className="ak-invoice-error">{key === "cardRefund" ? t["moloni.special.cardRefund"] : label(key)}</p>
+        ))}
+        {ledger.treatment !== "review" && <p>{t["moloni.special." + ledger.treatment]}</p>}
+        {ledger.expiryReview != null && (
+          <p className="moloni-message"><b>{money(ledger.expiryReview)}</b> · {t["moloni.special.cardExpiry"]}</p>
+        )}
+        {ledger.history.length > 0 && (
+          <details>
+            <summary>{label("voucherHistory")} ({ledger.history.length})</summary>
+            {ledger.history.map((event, index) => (
+              <div key={index} className="op-row">
+                <b>{event.reference} · {date(event.at)}</b>
+                <span>{label("voucher_" + event.type)} : {money(event.amount)}</span>
+                <span>{label("balance")} : {money(event.after)}</span>
+                {!!event.stripe && <small>{label("voucherStripe")} : {money(event.stripe)}</small>}
+              </div>
+            ))}
+          </details>
+        )}
+        <TaxReview companyId={companyId} setLocked={setLocked} refresh={refresh} subject="voucher"
+          draft={draft} target={card.id} previous={card.review} disabled={editing}
+          choices={ledger.canPropose ? ["VFU", "VFM"] : []} />
+      </>}
+    </article>
+  );
+}
+
+export default function MoloniOperationsPanel({ companyId, setLocked, onlyCards = false }: Props & { onlyCards?: boolean }) {
   const { t, label, money, date, percent } = useLabels();
-  const [tab, setTab] = useState("orders");
+  const [tab, setTab] = useState(onlyCards ? "vouchers" : "orders");
   const depositsOnly = tab === "deposits";
+  const vouchers = tab === "vouchers";
   const [editing, setEditing] = useState(false);
   const [version, setVersion] = useState(0);
   const [page, setPage] = useState(1);
@@ -838,14 +909,18 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
     setEditing(value);
     setLocked(value);
   };
-  const { data, error } = useAdminData<List>(
-    tab !== "rules"
-      ? base + "?scope=" + tab + "&page=" + page + "&search=" + encodeURIComponent(search)
+  const query = "&page=" + page + "&search=" + encodeURIComponent(search);
+  const orders = useAdminData<List>(
+    tab !== "rules" && !vouchers
+      ? base + "?scope=" + tab + query
       : "",
     version,
   );
+  const cards = useAdminData<{ companyId: number; items: Voucher[]; more: boolean }>(
+    vouchers ? "/moloni/special?kind=cards" + query : "", version);
+  const { data, error } = vouchers ? cards : orders;
   const catalog = useAdminData<Draft>(
-    tab === "orders" ? base + "/rules" : "",
+    tab === "orders" || vouchers ? base + "/rules" : "",
     version,
   );
   function refresh() {
@@ -857,8 +932,8 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
       : label("review");
   return (
     <section className="op-review">
-      <div className="finance-switch">
-        {["orders", "deposits", "rules"].map((k) => (
+      {!onlyCards && <div className="finance-switch">
+        {["orders", "deposits", "vouchers", "rules"].map((k) => (
           <button
             key={k}
             disabled={editing}
@@ -868,12 +943,12 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
             {label(k)}
           </button>
         ))}
-      </div>
+      </div>}
       {tab === "rules" ? (
         <DraftRules companyId={companyId} setLocked={lock} />
       ) : (
         <>
-          <p className="moloni-message">{label(depositsOnly ? "depositNote" : "preview")}</p>
+          <p className="moloni-message">{label(vouchers ? "vfm" : depositsOnly ? "depositNote" : "preview")}</p>
           {catalog.error && (
             <p role="alert">{t[catalog.error] || t["moloni.unavailable"]}</p>
           )}
@@ -891,10 +966,10 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
             }}
           >
             <input
-              aria-label={label("search")}
+              aria-label={label(vouchers ? "voucherSearch" : "search")}
               name="search"
               maxLength={80}
-              placeholder={label("search")}
+              placeholder={label(vouchers ? "voucherSearch" : "search")}
               disabled={editing}
             />
             <button
@@ -920,8 +995,11 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
             <p>{t["moloni.loading"]}</p>
           ) : data.items.length === 0 ? (
             <p>{depositsOnly ? label("depositEmpty") : t["moloni.special.empty"]}</p>
+          ) : vouchers ? (
+            cards.data?.items.map((card) => <VoucherRow key={card.id} card={card} companyId={companyId}
+              draft={catalog.data} setLocked={lock} refresh={refresh} editing={editing} />)
           ) : (
-            data.items.map((order) => (
+            orders.data?.items.map((order) => (
               <article key={order.id} className="admin-panel">
                 <div className="moloni-meta">
                   <strong>
@@ -1024,6 +1102,9 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
                         )}
                   </p>
                 ))}
+                {!depositsOnly && order.cards.length > 0 && order.stripePaid > 0 && (
+                  <p>{label("voucherStripe")} : {money(order.stripePaid)}</p>
+                )}
               </article>
             ))
           )}

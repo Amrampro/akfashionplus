@@ -6791,6 +6791,8 @@ textarea:focus {
   grid-template-columns: minmax(0, 2fr) minmax(110px, 1fr) minmax(125px, 1fr);
   font-variant-numeric: tabular-nums;
 }
+.op-voucher .op-row small { grid-column: 1 / -1; }
+.op-voucher .op-review:empty { display: none; }
 .op-deposit {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));

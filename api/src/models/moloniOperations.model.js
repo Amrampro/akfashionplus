@@ -3,6 +3,8 @@ import { withInvoiceLock } from "../services/moloniIssuance.service.js";
 import { operationControls } from "../services/moloniOperationControls.service.js";
 import { saleMarginEvidence } from "./openingLot.model.js";
 import { depositRefunds } from "./depositRefunds.model.js";
+import { taxReviews } from "./moloniReviews.model.js";
+import { voucherAccounts } from "./moloniVouchers.model.js";
 import {
   depositLedger,
   mainland,
@@ -16,19 +18,6 @@ import {
   reasons,
   eligibleReason,
 } from "../services/moloniOperations.service.js";
-
-export async function taxReviews(c, companyId, subject, ids) {
-  if (!ids.length) return new Map();
-  const [rows] = await c.execute(
-    `SELECT r.id,r.subject_id AS target,r.treatment,r.evidence,r.reason,r.destination,r.fiscal_revision AS revision
-       FROM moloni_tax_reviews r JOIN (
-         SELECT MAX(id) id FROM moloni_tax_reviews WHERE company_id=? AND subject=?
-           AND subject_id IN (${ids.map(() => "?").join(",")}) GROUP BY subject_id
-       ) latest ON r.id=latest.id`,
-    [companyId, subject, ...ids],
-  );
-  return new Map(rows.map((r) => [r.target, r]));
-}
 
 // A review is tied to one immutable transaction, never to the product or country alone.
 export async function proposeTreatment(companyId, actor, data) {
@@ -84,13 +73,15 @@ export async function proposeTreatment(companyId, actor, data) {
     } else {
       if (!["VFU", "VFM"].includes(treatment)) return false;
       const [[payment]] = await c.execute(
-        `SELECT id FROM payments p WHERE id=? AND purpose='gift_card_purchase'
+        `SELECT id,gift_card_id AS cardId FROM payments p WHERE id=? AND purpose='gift_card_purchase'
         AND status='succeeded' AND gift_card_id IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM stripe_payment_refunds r WHERE r.payment_id=p.id AND r.failed_at IS NULL)
         FOR UPDATE`,
         [target],
       );
       if (!payment) return false;
+      const account = (await voucherAccounts(c, companyId, [payment.cardId])).get(payment.cardId);
+      if (!account?.canPropose || account.issueId !== target) return false;
     }
     const [result] = await c.execute(
       `INSERT INTO moloni_tax_reviews
@@ -173,37 +164,22 @@ export function listOperations(companyId, page, search, depositsOnly = false) {
     if (!orders.length) return { companyId, items: [], more: false };
     const ids = orders.slice(0, 10).map((o) => o.id);
     if (orders.some((o) => o.giftCard > 0)) {
-      // Redemption is a separate payment. Only a single matching issue, with a
-      // proposal for the current revision, can inform the preview.
-      const [cards] = await c.query(
-        `SELECT p.order_id AS orderId,ROUND(p.amount_eur*100) AS amount,
-        (SELECT IF(COUNT(*)=1,MAX(v.id),NULL) FROM payments v
-          WHERE v.gift_card_id=p.gift_card_id AND v.purpose='gift_card_purchase'
-            AND v.status='succeeded' AND NOT EXISTS (SELECT 1 FROM stripe_payment_refunds r
-              WHERE r.payment_id=v.id AND r.failed_at IS NULL)) AS issueId
+      const [tenders] = await c.query(
+        `SELECT p.order_id AS orderId,p.method,p.gift_card_id AS cardId,ROUND(p.amount_eur*100) AS amount
         FROM payments p WHERE p.order_id IN (?) AND p.purpose='order'
-          AND p.method='gift_card' AND p.status='succeeded' ORDER BY p.id`,
+          AND p.status='succeeded' ORDER BY p.id`,
         [ids],
       );
-      const [[state]] = await c.execute(
-        "SELECT revision FROM moloni_fiscal_settings WHERE company_id=?",
-        [companyId],
-      );
-      const treatments = await taxReviews(
-        c,
-        companyId,
-        "voucher",
-        cards.map((p) => p.issueId).filter(Boolean),
-      );
-      for (const card of cards) {
-        const proposed = treatments.get(card.issueId);
-        const order = orders.find((o) => o.id === card.orderId);
+      const accounts = await voucherAccounts(c, companyId, tenders.map((p) => p.cardId));
+      for (const tender of tenders) {
+        const order = orders.find((o) => o.id === tender.orderId);
+        if (tender.method === "stripe") {
+          order.stripePaid = (order.stripePaid ?? 0) + tender.amount;
+          continue;
+        }
         (order.cards ??= []).push({
-          amount: card.amount,
-          treatment:
-            proposed && proposed.revision === state?.revision
-              ? proposed.treatment
-              : "review",
+          amount: tender.amount,
+          treatment: accounts.get(tender.cardId)?.treatment ?? "review",
         });
       }
     }

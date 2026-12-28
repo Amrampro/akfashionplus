@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import mysql from "mysql2/promise";
 import { db } from "../src/config/database.js";
+import { listSpecial } from "../src/services/moloniCredits.service.js";
 import { depositRefunds, incomeRefund } from "../src/models/depositRefunds.model.js";
 import {
   depositLedger,
@@ -397,12 +398,14 @@ test("gift cards: split payment, purpose, partial use, expiry, reservations and 
     const order = {
       ...pt,
       giftCard: 5000,
+      stripePaid: 7300,
       cards: [{ amount: 5000, treatment }],
     };
     assert.equal(
       prepareOperation(order, [sale], []).rows[0].vat,
       treatment === "VFM" ? 2300 : null,
     );
+    assert.equal(prepareOperation({ ...order, stripePaid: 7299 }, [sale], []).rows[0].vat, null);
   }
 });
 
@@ -460,7 +463,19 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
     UPDATE order_items SET rental_returned_at='2027-01-04' WHERE id=1;
     CREATE TABLE payments(id INT PRIMARY KEY,purpose TEXT,method TEXT,order_id INT,status TEXT,amount_eur INT,gift_card_id INT);
     INSERT INTO payments VALUES (1,'gift_card_purchase','stripe',NULL,'succeeded',50,7),
-      (2,'order','gift_card',2,'succeeded',25,7);
+      (2,'order','gift_card',2,'succeeded',25,7),(8,'order','stripe',2,'succeeded',98,NULL);
+    ALTER TABLE payments ADD payment_reference VARCHAR(100), ADD succeeded_at DATETIME;
+    UPDATE payments SET payment_reference='PAY-CARD',succeeded_at='2027-01-01' WHERE id=1;
+    CREATE TABLE gift_cards(id INT PRIMARY KEY,source TEXT,status TEXT,initial_balance_eur INT,
+      current_balance_eur INT,reserved_balance_eur INT,expires_at DATETIME,serial_number TEXT);
+    INSERT INTO gift_cards VALUES (7,'customer_purchase','active',50,25,0,NULL,'PRIVATE-CARD');
+    CREATE TABLE gift_card_transactions(id INT PRIMARY KEY,gift_card_id INT,payment_id INT,order_id INT,
+      type TEXT,created_at DATETIME,amount_eur INT,balance_before_eur INT,balance_after_eur INT,
+      reserved_before_eur INT,reserved_after_eur INT);
+    INSERT INTO gift_card_transactions VALUES
+      (1,7,1,NULL,'created','2027-01-01',50,0,50,0,0),
+      (2,7,2,2,'payment_reserved','2027-01-02',25,50,50,0,25),
+      (3,7,2,2,'payment_completed','2027-01-02',25,50,25,25,0);
     CREATE TABLE stripe_payment_refunds(id BIGINT UNSIGNED PRIMARY KEY,payment_id INT,failed_at DATETIME,amount_eur DECIMAL(12,2));
     CREATE TABLE moloni_fiscal_settings(company_id INT PRIMARY KEY,revision INT,catalog JSON,draft JSON,saved_at DATETIME);
     INSERT INTO moloni_fiscal_settings VALUES(1,2,'{"zone":"PT","vat":[{"id":1,"value":23}],"exemptions":[{"code":"M13"}]}','{}',NOW());
@@ -587,7 +602,8 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
       INSERT INTO order_items SELECT 4,3,product_id,product_name,item_type,condition_type,is_gift,line_total_eur,
         rental_deposit_eur,rental_status,rental_days,rental_start_date,rental_end_date,rental_price_per_day_eur,
         quantity,rental_picked_up_at,rental_returned_at FROM order_items WHERE id=1;
-      INSERT INTO payments VALUES (3,'order','stripe',3,'succeeded',646,NULL),(4,'order','stripe',2,'succeeded',123,NULL);
+      INSERT INTO payments (id,purpose,method,order_id,status,amount_eur,gift_card_id)
+        VALUES (3,'order','stripe',3,'succeeded',646,NULL),(4,'order','stripe',1,'succeeded',123,NULL);
       INSERT INTO stripe_payment_refunds VALUES (5,3,NULL,250),(6,3,NOW(),100),(7,4,NULL,100);`);
     const read = async () => (await listOperations(1,1,"PT3",true)).items[0].rows;
     assert.equal((await listOperations(1,1,"AO2",true)).items.length,0);
@@ -665,6 +681,19 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
       assert.equal(order.rows[0].review.treatment, "M05");
       assert.equal(order.rows[0].category, "Calçado");
       assert.deepEqual(order.cards, [{ amount: 2500, treatment: "VFM" }]);
+      assert.equal(order.stripePaid,9800);
+      const register = (search) => listSpecial(1,"cards",1,null,search);
+      const rows = await register("AO2");
+      assert.equal(rows.items.length,1);
+      assert.equal(JSON.stringify(rows).includes("PRIVATE-CARD"),false);
+      const ledger = rows.items[0].ledger;
+      assert.deepEqual(ledger.issues,[]);
+      assert.deepEqual([ledger.used,ledger.available,ledger.treatment],[2500,2500,"VFM"]);
+      assert.deepEqual(ledger.history.map((e)=>e.stripe),[null,9800]);
+      assert.equal((await register("PAY-CARD")).items.length,1);
+      assert.equal((await register("PRIVATE-CARD")).items.length,0);
+      assert.equal((await register("PT3")).items.length,0);
+      assert.equal(await register("f".repeat(81)),null);
       await pool.query(
         "INSERT INTO moloni_order_invoices VALUES (1,2,'creating')",
       );
@@ -673,6 +702,18 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
       await pool.query("UPDATE moloni_fiscal_settings SET revision=3");
       assert.equal((await read()).cards[0].treatment, "review");
       assert.equal((await readOperationRules(1)).stale, true);
+      assert.deepEqual((await register("")).items[0].ledger.issues,["voucherStale"]);
+      await pool.query("UPDATE moloni_fiscal_settings SET revision=2; INSERT INTO stripe_payment_refunds VALUES (20,1,NULL,5)");
+      assert.equal((await read()).cards[0].treatment, "review");
+      const pending = (await register("")).items[0];
+      assert.equal(pending.ledger.refunded,500);
+      assert.equal(pending.ledger.canPropose,false);
+      assert.equal(pending.state,"cardRefund");
+      await pool.query("UPDATE stripe_payment_refunds SET failed_at=NOW() WHERE id=20");
+      assert.equal((await read()).cards[0].treatment,"VFM");
+      await pool.query("UPDATE gift_cards SET current_balance_eur=40 WHERE id=7");
+      assert.equal((await read()).cards[0].treatment,"review");
+      assert.equal(await offer({subject:"voucher",target:1,version:pending.review.id,treatment:"VFM"}),false);
     },
   );
 });

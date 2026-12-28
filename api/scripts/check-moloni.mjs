@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { db } from "../src/config/database.js";
 import { listOperations, readOperationRules } from "../src/models/moloniOperations.model.js";
+import { listVouchers } from "../src/models/moloniVouchers.model.js";
 import { operationControls } from "../src/services/moloniOperationControls.service.js";
 import { openingReviewChecks } from "../src/models/openingLot.model.js";
 import {
@@ -457,6 +458,9 @@ async function reportControls(settings, proposal, catalog) {
     }
   }
   const card = controls.find((c) => c.kind === "giftCard");
+  const method = catalog.payments.find((m) => m.id === Number(draft["payments.gift_card"]));
+  console.log("[AKF-OPS] Cartao Oferta KAVULA visible et associe :",
+    method?.name?.normalize("NFC").trim().toLowerCase() === "cartão oferta kavula");
   console.log("[AKF-OPS] Carte cadeau associee dans le catalogue et distincte de Stripe :",
     !!draft["payments.stripe"] && !card.issues.includes("payment") && !card.issues.includes("sharedPayment"));
 }
@@ -484,6 +488,11 @@ async function checkTaxCodes() {
   const saved = await readOperationRules(companyId);
   const before = await invoicePolicy(companyId);
   const deposits = await listOperations(companyId, 1, "", true);
+  const vouchers = await listVouchers(companyId, 1);
+  if (!check(!vouchers.writeEnabled && vouchers.items.every((v) =>
+    !v.ledger || (v.ledger.issueId === v.id && Array.isArray(v.ledger.history) &&
+      (v.ledger.treatment === "review" || v.review?.revision === saved.revision))),
+    "[AKF-DB] Registre KAVULA et revisions en lecture seule")) return;
   if (!check(deposits.items.every((o) => o.rows.some((r) =>
     r.kind === "rental" && r.deposit > 0)), "Lecture du registre des cautions")) return;
   console.log("[AKF-DB] Registre des cautions accessible | quatre traitements desactives :",

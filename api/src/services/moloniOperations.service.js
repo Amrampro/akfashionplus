@@ -295,16 +295,20 @@ export function prepareOperation(order, items, entries, rates = []) {
   const cards = order.cards ?? [];
   const underlying =
     !order.giftCard ||
-    (cards.every((c) => c.treatment === "VFM") &&
+    (amount(order.giftCard) && amount(order.stripePaid ?? 0) &&
+      order.giftCard + (order.stripePaid ?? 0) === order.total &&
+      cards.every((c) => c.treatment === "VFM" && amount(c.amount) && c.amount > 0) &&
       cards.reduce((s, c) => s + c.amount, 0) === order.giftCard);
   const preview =
     underlying &&
+    (!order.giftCard || (order.paid === order.total && !!order.paidAt)) &&
     !order.discount &&
     !order.refunded &&
     order.paymentStatus === "paid" &&
     order.status !== "cancelled";
   const rows = [];
   let review =
+    !underlying ||
     !!order.discount ||
     !!order.refunded ||
     order.status === "cancelled" ||
@@ -427,6 +431,7 @@ export function prepareOperation(order, items, entries, rates = []) {
     market: market(order.country),
     country: order.country,
     giftCard: order.giftCard,
+    stripePaid: order.stripePaid ?? 0,
     cards,
     shippingTotal: order.shipping,
     continental,

@@ -530,6 +530,7 @@ router.get("/special", async (req, res) => {
     kind,
     Number(page),
     id,
+    req.query.search,
   );
   if (!data) return fail(res, 422, "moloni.invalid");
   return ok(res, data);

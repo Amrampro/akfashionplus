@@ -10,7 +10,7 @@ import {
 import { LanguageContext } from "../../contexts/LanguageContext";
 import { useAdminData } from "../../hooks/useAdminData";
 import { post } from "../../services/api";
-import { TaxReview, type Draft, type Review } from "./MoloniOperationsPanel";
+import MoloniOperationsPanel from "./MoloniOperationsPanel";
 
 type Entry = {
   id: number;
@@ -26,10 +26,6 @@ type Entry = {
   days?: number;
   rentalStatus?: string;
   giftStatus?: string;
-  balance?: number;
-  reserved?: number;
-  expiresAt?: number;
-  review?: Review;
 };
 type List = {
   companyId: number | null;
@@ -66,13 +62,12 @@ export default function MoloniSpecialPanel({
   const [version, setVersion] = useState(0);
   const [busy, setBusy] = useState(false);
   const [reviewing,setReviewing] = useState(false);
-  const draft = useAdminData<Draft>(kind==="cards"?"/moloni/operations/rules":"",version);
   const [failure, setFailure] = useState("");
   const [done, setDone] = useState<number>();
   const [preview, setPreview] = useState<Preview & { id: number }>();
   const [quantities, setQuantities] = useState<number[]>([]);
   const { data, error } = useAdminData<List>(
-    "/moloni/special?kind=" +
+    kind === "cards" ? "" : "/moloni/special?kind=" +
       kind +
       "&page=" +
       page +
@@ -170,7 +165,10 @@ export default function MoloniSpecialPanel({
           {ready ? t["moloni.sync.readOnly"] : t["moloni.paused"]}
         </div>
       )}
-      {kind === "cards" && <p className="moloni-message">{t["moloni.ops.vfm"]}</p>}
+      {kind === "cards" ? (
+        <MoloniOperationsPanel onlyCards companyId={companyId}
+          setLocked={(value) => { setLocked(value); setReviewing(value); }} />
+      ) : <>
       {(error || failure) && (
         <div role="alert" className="moloni-message">
           {t[error || failure] || t["moloni.unavailable"]}
@@ -194,17 +192,12 @@ export default function MoloniSpecialPanel({
               <strong>{row.reference}</strong>
               {row.invoice && <small>{row.invoice}</small>}
               {row.name && <small>{row.name}</small>}
-              {!!row.expiresAt && <small>{t["moloni.ops.expires"]} : {new Date(row.expiresAt).toLocaleDateString(locale, {timeZone:"Europe/Lisbon"})}</small>}
               {row.state && (
                 <small>
                   {label(row.state)}
                   {row.creditId ? " #" + row.creditId : ""}
                 </small>
               )}
-              {kind==="cards" && row.state!=="cardRefund" && <TaxReview
-                companyId={companyId} setLocked={v=>{setLocked(v);setReviewing(v);}}
-                subject="voucher" draft={draft.data} target={row.id} refresh={()=>refresh(page)}
-                choices={["VFU","VFM"]} previous={row.review} disabled={reviewing}/>}
               {row.rentalStatus && (
                 <small>
                   {label("status." + row.rentalStatus)} · {row.quantity} ×{" "}
@@ -217,8 +210,6 @@ export default function MoloniSpecialPanel({
             </div>
             <div>
               <strong>{money.format(row.amount)}</strong>
-              {row.balance != null && <small>{t["moloni.ops.balance"]} : {money.format(row.balance)}</small>}
-              {!!row.reserved && <small>{t["moloni.ops.reserved"]} : {money.format(row.reserved)}</small>}
               {row.deposit != null && (
                 <small>
                   {t["moloni.fiscal.deposit"]} : {money.format(row.deposit)}
@@ -328,6 +319,7 @@ export default function MoloniSpecialPanel({
           <RefreshCw size={16} />
         </button>
       </div>
+      </>}
     </section>
   );
 }
