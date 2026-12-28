@@ -6,7 +6,7 @@ import { readOperationRules, rentalSource } from "../models/moloniOperations.mod
 import { fiscalSettings } from "./moloniFiscal.service.js";
 import { invoicePolicy, withInvoiceLock } from "./moloniIssuance.service.js";
 import { depositLedger, rentalAccount, validDraft } from "./moloniOperations.service.js";
-import { operationsAllowed } from "./moloniOperationControls.service.js";
+import { documentServices, operationsAllowed, serviceBinding } from "./moloniOperationControls.service.js";
 import { InvoiceProblem, invoiceLine, orderCustomer } from "./moloniReceipt.service.js";
 
 const sources = ["guarantee", "voucher", "supplement", "expiry"];
@@ -87,16 +87,9 @@ async function voucherEvent(c, settings, proposal, kind, id) {
 // Scope the product, VAT, document type and approval to this exact ruleset.
 // The existence of a generic 23% tax in the catalogue is never enough.
 export function operationService(settings, proposal, treatment, type, env = process.env) {
-  requireProof(Object.hasOwn(services,treatment), "service");
-  const key = "MOLONI_" + treatment.toUpperCase() + "_SERVICE";
-  const value = env[key] ?? "";
-  const [, , , product, tax] = value.split(":");
-  const productId = Number(product), taxId = Number(tax);
-  requireProof(positive(productId) && positive(taxId) &&
-    value === [settings.companyId,settings.revision,proposal.version,productId,taxId,type].join(":") &&
-    ![env.MOLONI_RENTAL_PRODUCT_ID,env.MOLONI_SHIPPING_PRODUCT_ID].includes(product) &&
-    settings.catalog.vat.some(v => v.id === taxId && v.value === 23), "service");
-  return {kind:treatment,productId,taxId};
+  const binding = serviceBinding(settings, proposal, treatment, env);
+  requireProof(binding && documentServices[treatment].type === type, "service");
+  return binding;
 }
 
 export async function operationPlan(c, job) {

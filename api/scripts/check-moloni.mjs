@@ -2,7 +2,7 @@ import "dotenv/config";
 import { db } from "../src/config/database.js";
 import { listOperations, readOperationRules } from "../src/models/moloniOperations.model.js";
 import { listVouchers } from "../src/models/moloniVouchers.model.js";
-import { operationControls } from "../src/services/moloniOperationControls.service.js";
+import { documentServices, operationControls, serviceBinding } from "../src/services/moloniOperationControls.service.js";
 import { openingReviewChecks } from "../src/models/openingLot.model.js";
 import {
   checkCompany,
@@ -423,6 +423,8 @@ async function checkEntities(companyId) {
 async function reportControls(settings, proposal, catalog) {
   const { draft } = reconcile(settings, catalog);
   const controls = operationControls({ ...settings, catalog, draft }, proposal);
+  if (Number.isSafeInteger(settings.revision) && Number.isSafeInteger(proposal.version))
+    console.log("[AKF-OPS] Revision fiscale :", settings.revision, "| version des regles :", proposal.version);
   const labels = {
     shipping: "Livraison", rental: "Location", deposit: "Caution", giftCard: "Carte cadeau",
     revision: "brouillon absent ou version a revoir", service: "identifiant de service absent ou invalide",
@@ -456,6 +458,25 @@ async function reportControls(settings, proposal, catalog) {
         check(false, label);
       }
     }
+  }
+  for (const [kind, { reference, type }] of Object.entries(documentServices)) {
+    const label = "[AKF-OPS] " + reference + " " + type;
+    if (!process.env["MOLONI_" + kind.toUpperCase() + "_SERVICE"]) {
+      console.log(label, ": non associe");
+      continue;
+    }
+    const binding = serviceBinding(settings, proposal, kind);
+    if (!check(binding && serviceBinding({ ...settings, catalog }, proposal, kind),
+      label + " : liaison et TVA concordantes")) continue;
+    try {
+      await checkService(settings.companyId, binding.productId, binding.taxId,
+        AbortSignal.timeout(15000), kind);
+      check(true, label + " : service visible, sans stock, TVA 23 %");
+    } catch {
+      check(false, label + " : service ou identifiant a verifier");
+    }
+    const set = Number(draft["series." + type]);
+    console.log(label, ": serie active associee :", catalog.series[type]?.some(s => s.id === set && s.active) === true);
   }
   const card = controls.find((c) => c.kind === "giftCard");
   const method = catalog.payments.find((m) => m.id === Number(draft["payments.gift_card"]));

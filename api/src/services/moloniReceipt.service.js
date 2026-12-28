@@ -7,7 +7,7 @@ import {
 } from "./moloni.service.js";
 import { fiscalSettings } from "./moloniFiscal.service.js";
 import { mainland, rentalTiming, splitShipping } from "./moloniOperations.service.js";
-import { operationsAllowed } from "./moloniOperationControls.service.js";
+import { documentServices, operationsAllowed } from "./moloniOperationControls.service.js";
 import { readOperationRules } from "../models/moloniOperations.model.js";
 import { confirmedRecord } from "../models/moloniDecisions.model.js";
 import { voucherAccounts } from "../models/moloniVouchers.model.js";
@@ -405,8 +405,8 @@ export function isPortugueseConsumer(c) {
 // The same read-only verification runs in the deployment diagnostic and
 // immediately before the worker writes a draft or closes it.
 const serviceReferences = {
-  rental:"AK-S-ALUGUER-PT", shipping:"AK-S-PORTES-PT", supplement:"AK-S-SUPLEMENTO-PT",
-  expiry:"AK-S-VALIDADE-PT", VFU:"AK-S-VFU-PT",
+  rental:"AK-S-ALUGUER-PT", shipping:"AK-S-PORTES-PT",
+  ...Object.fromEntries(Object.entries(documentServices).map(([k,s]) => [k,s.reference])),
 };
 export async function checkService(companyId, productId, taxId, signal, kind = "shipping") {
   requireValue(positiveId(productId) && positiveId(taxId) &&

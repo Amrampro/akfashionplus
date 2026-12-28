@@ -122,3 +122,21 @@ test("a missing, removed or shared gift card mapping is never reported as linked
     assert.ok(state.issues.includes(card === "2" ? "sharedPayment" : "payment"));
   }
 });
+
+test("three service links are visible without enabling fiscal writes or returning approval values", () => {
+  const bound = { ...env, MOLONI_SUPPLEMENT_SERVICE:"57:3:5:21:1:FT",
+    MOLONI_EXPIRY_SERVICE:"57:3:5:22:1:FT", MOLONI_VFU_SERVICE:"57:3:5:23:1:FR" };
+  const result = operationControls(settings, proposal, bound);
+  assert.ok(result.every(c => !c.enabled));
+  assert.deepEqual(result.flatMap(c => c.services.map(s => [c.kind,s.key,s.type,s.productId])), [
+    ["deposit","supplement","FT",21], ["giftCard","expiry","FT",22], ["giftCard","VFU","FR",23],
+  ]);
+  assert.equal(JSON.stringify(result).includes("57:3:5"), false);
+  for (const value of ["57:3:5:22:1:FR","57:3:5:11:1:FR","57:3:5:23:2:FR",
+    "57:3:5:23:1:FT","57:3:4:23:1:FR","57:4:5:23:1:FR","58:3:5:23:1:FR"]) {
+    const cards = operationControls(settings,proposal,{...bound,MOLONI_VFU_SERVICE:value})
+      .find(c => c.kind === "giftCard");
+    assert.equal(cards.services.find(s => s.key === "VFU").productId, null);
+    assert.equal(cards.enabled,false);
+  }
+});

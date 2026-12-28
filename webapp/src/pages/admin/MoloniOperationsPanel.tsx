@@ -46,6 +46,7 @@ export type Draft = {
     enabled: boolean;
     issues: string[];
     missing: string[];
+    services?: { key: string; type: "FT" | "FR"; reference: string; productId: number | null }[];
   }[];
 };
 type Decision = { reference: string; phase: string; number?: string; amount: number; error?: string };
@@ -503,7 +504,7 @@ function DraftRules({ companyId, setLocked }: Props) {
     <section className="admin-panel op-review">
       <h3>{label("control.title")}</h3>
       <dl className="op-controls">
-        {data.controls?.map(({ kind, enabled, issues, missing }) => (
+        {data.controls?.map(({ kind, enabled, issues, missing, services }) => (
           <div key={kind}>
             <dt>{label("control." + kind)}</dt>
             <dd className="op-state">
@@ -521,6 +522,14 @@ function DraftRules({ companyId, setLocked }: Props) {
                 <strong>{label("control.rentalLinked")}{!issues.includes("vat") && " · 23 %"}{issues.length > 0 && " · "}</strong>
               )}
               {issues.map((code) => label("control." + code)).join(" · ")}
+              {services?.map(service => (
+                <p key={service.key}>
+                  <strong>{label("doc." + service.key)}</strong><br />
+                  {service.reference} · {service.type} · {service.productId
+                    ? "Moloni #" + service.productId + " · 23 %"
+                    : label("control.service")}
+                </p>
+              ))}
               {kind === "rental" && <p>{label("control.rentalScope")}</p>}
               {!!missing.length && (
                 <p>{label("control.missing")}: {missing.map(label).join(", ")}</p>

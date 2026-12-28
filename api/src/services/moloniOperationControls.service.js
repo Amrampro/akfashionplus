@@ -37,6 +37,31 @@ function validId(value) {
     Number(value) <= 2147483647;
 }
 
+export const documentServices = {
+  supplement: { control: "deposit", type: "FT", reference: "AK-S-SUPLEMENTO-PT" },
+  expiry: { control: "giftCard", type: "FT", reference: "AK-S-VALIDADE-PT" },
+  VFU: { control: "giftCard", type: "FR", reference: "AK-S-VFU-PT" },
+};
+
+// Keep service identification separate from permission to issue. The panel,
+// deployment probe and worker must all interpret the very same binding.
+export function serviceBinding(settings, proposal, kind, env = process.env) {
+  if (!Object.hasOwn(documentServices, kind) || !settings.savedAt ||
+      settings.catalog?.zone !== "PT" || proposal.companyId !== settings.companyId ||
+      proposal.revision !== settings.revision || proposal.stale !== false ||
+      ![settings.companyId, settings.revision, proposal.version].every(n => Number.isSafeInteger(n) && n > 0))
+    return null;
+  const configured = k => env["MOLONI_" + k.toUpperCase() + "_SERVICE"] ?? "";
+  const value = configured(kind);
+  const [, , , product, tax] = value.split(":");
+  if (!validId(product) || !validId(tax) ||
+      value !== [settings.companyId, settings.revision, proposal.version, product, tax, documentServices[kind].type].join(":") ||
+      [env.MOLONI_RENTAL_PRODUCT_ID, env.MOLONI_SHIPPING_PRODUCT_ID].includes(product) ||
+      Object.keys(documentServices).some(k => k !== kind && configured(k).split(":")[3] === product) ||
+      !settings.catalog.vat?.some(v => v.id === Number(tax) && v.value === 23)) return null;
+  return { kind, productId: Number(product), taxId: Number(tax) };
+}
+
 // These are checks on saved settings, not a validation of a remote product,
 // a tax opinion, or permission to issue outside the ordinary schedule.
 export function operationControls(settings, proposal, env = process.env) {
@@ -80,7 +105,12 @@ export function operationControls(settings, proposal, env = process.env) {
     if (control.start && lisbonMidnight(env[control.start]) === null)
       issues.push("startDate");
     if (!control.released) issues.push("workflow");
-    return { kind, missing, issues, enabled: !issues.length && !missing.length };
+    const services = Object.entries(documentServices)
+      .filter(([, service]) => service.control === kind)
+      .map(([key, {type, reference}]) => ({
+        key, type, reference, productId: serviceBinding(settings, proposal, key, env)?.productId ?? null,
+      }));
+    return { kind, missing, issues, services, enabled: !issues.length && !missing.length };
   });
 }
 
