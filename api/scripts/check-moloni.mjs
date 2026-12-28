@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { db } from "../src/config/database.js";
 import { readOperationRules } from "../src/models/moloniOperations.model.js";
+import { operationControls } from "../src/services/moloniOperationControls.service.js";
 import { openingReviewChecks } from "../src/models/openingLot.model.js";
 import {
   checkCompany,
@@ -416,6 +417,27 @@ async function checkEntities(companyId) {
   await checkConsumer(companyId);
 }
 
+function reportControls(settings, proposal, catalog) {
+  const { draft } = reconcile(settings, catalog);
+  const controls = operationControls({ ...settings, catalog, draft }, proposal);
+  const labels = {
+    shipping: "Livraison", rental: "Location", deposit: "Caution", giftCard: "Carte cadeau",
+    revision: "brouillon absent ou version a revoir", service: "identifiant de service absent ou invalide",
+    sharedService: "services non distincts", vat: "taux de 23 % non associe",
+    payment: "moyen de paiement absent du catalogue ou non associe",
+    sharedPayment: "meme moyen que Stripe", approval: "sans autorisation",
+    mismatch: "autorisation non concordante", workflow: "emission non disponible",
+  };
+  for (const control of controls) {
+    const details = control.issues.map((code) => labels[code]);
+    if (control.missing.length) details.push("regles a completer : " + control.missing.join(", "));
+    console.log("[AKF-OPS]", labels[control.kind], control.enabled ? "ON" : "OFF", details.join(" ; "));
+  }
+  const card = controls.find((c) => c.kind === "giftCard");
+  console.log("[AKF-OPS] Carte cadeau associee dans le catalogue et distincte de Stripe :",
+    !!draft["payments.stripe"] && !card.issues.includes("payment") && !card.issues.includes("sharedPayment"));
+}
+
 // Opt-in deployment probe. Only application-defined codes and booleans may
 // reach the CI log. Do not refresh the stored catalogue or the fiscal revision.
 async function checkTaxCodes() {
@@ -449,9 +471,18 @@ async function checkTaxCodes() {
   report("absents", codes.filter((code) => !active.has(code)));
   report("ecarts avec le site", saved.reasons.filter((r) => r.available !== active.has(r.code)).map((r) => r.code));
   console.log("[AKF-CATALOG] TVA 23 % :", catalog.vat.some((t) => t.value === 23));
+  const settings = await fiscalSettings(companyId);
+  reportControls(settings, saved, catalog);
+  console.log("[AKF-DB] Version serveur et brouillon alignes :",
+    !!settings.savedAt && settings.revision === before.revision && !!saved.version && !saved.stale);
+  console.log("[AKF-DB] Programmation au premier jour autorise :",
+    before.policy.selection === "scheduled" &&
+    before.policy.startsAt === Date.parse(firstIssueDate + "T00:00:00Z"));
   const after = await invoicePolicy(companyId);
   const unchanged = before.policy.version === after.policy.version &&
     before.policy.startsAt === after.policy.startsAt &&
+    before.policy.series === after.policy.series &&
+    before.revision === after.revision &&
     before.policy.selection === after.policy.selection &&
     (await fiscalSettings(companyId)).revision === saved.revision &&
     (await readOperationRules(companyId)).version === saved.version;
@@ -629,21 +660,7 @@ async function inspect() {
   check(portugueseSaleRule(catalog, draft, "sale"), "PT neuf : TVA 23 %");
   check(portugueseSaleRule(catalog, draft, "second_hand"), "PT occasion : motif M13");
   check(draft.priceBasis === "inclusive", "Prix TTC compatibles avec le total encaisse");
-  const services = ["shipping", "rental", "deposit", "gift"];
-  for (const kind of services) {
-    const id = env["MOLONI_" + kind.toUpperCase() + "_PRODUCT_ID"];
-    if (
-      !draft["PT." + kind] ||
-      !/^[1-9]\d*$/.test(id || "")
-    )
-      console.log(
-        "[REVUE]",
-        kind,
-        ": configuration partielle, verifier avant utilisation",
-      );
-  }
-  if (!draft["payments.gift_card"])
-    console.log("[REVUE] Paiement par carte cadeau non associe");
+  reportControls(settings, await readOperationRules(companyId), catalog);
   if (process.argv.includes("--entities")) {
     await checkEntities(companyId);
     return;

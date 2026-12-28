@@ -346,8 +346,8 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
     INSERT INTO payments VALUES (1,'gift_card_purchase','stripe',NULL,'succeeded',50,7),
       (2,'order','gift_card',2,'succeeded',25,7);
     CREATE TABLE stripe_payment_refunds(payment_id INT,failed_at DATETIME);
-    CREATE TABLE moloni_fiscal_settings(company_id INT PRIMARY KEY,revision INT,catalog JSON);
-    INSERT INTO moloni_fiscal_settings VALUES(1,2,'{"zone":"PT","vat":[{"id":1,"value":23}],"exemptions":[{"code":"M13"}]}');
+    CREATE TABLE moloni_fiscal_settings(company_id INT PRIMARY KEY,revision INT,catalog JSON,draft JSON,saved_at DATETIME);
+    INSERT INTO moloni_fiscal_settings VALUES(1,2,'{"zone":"PT","vat":[{"id":1,"value":23}],"exemptions":[{"code":"M13"}]}','{}',NOW());
     CREATE TABLE schema_migrations(version VARCHAR(60) PRIMARY KEY);
   `);
   const sql = await readFile(
@@ -360,6 +360,8 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
     "draft is scoped to the current revision, does not overwrite approvals, flags absent codes",
     async () => {
       const draft = await readOperationRules(1);
+      assert.equal(draft.controls.length, 4);
+      assert.ok(draft.controls.every((c) => !c.enabled && c.issues.includes("revision")));
       assert.equal(draft.reasons.length, Object.keys(reasons).length);
       assert.deepEqual(
         draft.reasons.filter((r) => r.available).map((r) => r.code),

@@ -6736,6 +6736,33 @@ textarea:focus {
 .op-review .supplier-actions {
   flex-wrap: wrap;
 }
+.op-controls {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--ak-navy, #071846);
+}
+.op-controls > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(135px, 1fr) minmax(0, 4fr);
+  gap: 12px;
+  padding-block: 14px;
+  border-top: 1px solid var(--ak-line);
+  line-height: 1.5;
+}
+.op-controls dt, .op-controls .op-state { font-weight: 700; }
+.op-controls dd { margin: 0; }
+.op-controls .op-state {
+  display: flex;
+  align-items: center;
+  align-self: start;
+  gap: 6px;
+}
+.op-controls svg { flex: none; }
+.op-controls dd p { margin: 4px 0 0; }
+@media (max-width: 760px) {
+  .op-controls > div { grid-template-columns: 1fr auto; gap: 6px; }
+  .op-controls dd:last-child { grid-column: 1 / -1; }
+}
 .op-review input, .op-review select {
   min-width: 0;
   width: 100%;

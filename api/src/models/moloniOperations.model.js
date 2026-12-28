@@ -1,5 +1,6 @@
 import { db, transaction } from "../config/database.js";
 import { withInvoiceLock } from "../services/moloniIssuance.service.js";
+import { operationControls } from "../services/moloniOperationControls.service.js";
 import { saleMarginEvidence } from "./openingLot.model.js";
 import {
   mainland,
@@ -319,7 +320,7 @@ export async function registerEntry(companyId, actor, data) {
 
 export async function readOperationRules(companyId, c = db) {
   const [[state]] = await c.execute(
-    `SELECT revision,catalog FROM moloni_fiscal_settings WHERE company_id=?`,
+    `SELECT revision,catalog,draft,saved_at AS savedAt FROM moloni_fiscal_settings WHERE company_id=?`,
     [companyId],
   );
   const [[row]] = await c.execute(
@@ -334,7 +335,7 @@ export async function readOperationRules(companyId, c = db) {
   );
   const decode = (v) => (typeof v === "string" ? JSON.parse(v) : v);
   const catalog = decode(state?.catalog);
-  return {
+  const proposal = {
     companyId,
     revision: state?.revision ?? 0,
     version: row?.id ?? 0,
@@ -354,6 +355,13 @@ export async function readOperationRules(companyId, c = db) {
     })),
     rates:
       catalog?.zone === "PT" ? catalog.vat.filter((v) => v.value === 23) : [],
+  };
+  return {
+    ...proposal,
+    controls: operationControls(
+      { companyId, revision: state?.revision, savedAt: state?.savedAt, catalog, draft: decode(state?.draft) ?? {} },
+      proposal,
+    ),
   };
 }
 

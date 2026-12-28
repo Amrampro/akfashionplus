@@ -209,6 +209,32 @@ test("legacy approval cannot turn a deposit, advance, gift or voucher into an or
   assert.equal(network.mock.callCount(),0);
 });
 
+test("even explicit operation flags cannot release unfinished workflows or disrupt a simple sale", async (t) => {
+  const network = setup(t, midnight);
+  for (const key of ["SHIPPING", "RENTAL", "DEPOSIT", "GIFT_CARD"])
+    process.env["MOLONI_" + key + "_APPROVAL"] = "57:3:5";
+  process.env.MOLONI_SHIPPING_PRODUCT_ID = "11";
+  process.env.MOLONI_RENTAL_PRODUCT_ID = "12";
+  const args = { mode: "issue", billing: { country: "PT", customerId: 8 },
+    rules: { "payments.gift_card": "3", "PT.rental": "vat:1" } };
+  const result = await preparePT(args);
+  assert.equal(result.data.payments[0].value, 123);
+  assert.equal(result.data.payments[0].paymentMethodId, 2);
+  const item = { item_type: "purchase", condition_type: "new", remoteId: 9, qty: 1, price: 120, total: 120 };
+  await assert.rejects(preparePT({ ...args, order: { subtotal_eur: 120, shipping_total_eur: 3 },
+    items: [item] }), /operationsReview/);
+  for (const deposit of [0, 23]) {
+    const rental = { item_type: "rental", rental_status: "collected", collectedAt: midnight,
+      rental_days: 1, duration: 1, qty: 1, price: 123 - deposit, rental_price_per_day_eur: 123 - deposit,
+      rental_deposit_eur: deposit, total: 123, startDate: "2027-01-01", endDate: "2027-01-02" };
+    await assert.rejects(preparePT({ ...args, items: [rental] }), /operationsReview/);
+  }
+  for (const paid of [[{ method: "gift_card", amount: 123 }],
+    [{ method: "gift_card", amount: 23 }, { method: "stripe", amount: 100 }]])
+    await assert.rejects(preparePT({ ...args, paid }), /operationsReview/);
+  assert.equal(network.mock.callCount(), 0);
+});
+
 test("the generic customer cannot replace a missing billing link and must be anonymous, active, default and Portuguese", async (t) => {
   setup(t, midnight);
   process.env.MOLONI_CONSUMER_CUSTOMER_ID = "9";

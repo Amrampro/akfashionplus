@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   ArrowRight,
   RefreshCw,
+  LockKeyhole,
+  CheckCircle2,
   Save,
   Search,
   Plus,
@@ -39,6 +41,12 @@ export type Draft = {
   operations: Record<string, string>;
   rates: { name: string; id: number }[];
   rules: Rules;
+  controls: {
+    kind: "shipping" | "rental" | "deposit" | "giftCard";
+    enabled: boolean;
+    issues: string[];
+    missing: string[];
+  }[];
 };
 type Entry = {
   kind: string;
@@ -444,6 +452,27 @@ function DraftRules({ companyId, setLocked }: Props) {
   if (!data) return <p>{t["moloni.loading"]}</p>;
   return (
     <section className="admin-panel op-review">
+      <h3>{label("control.title")}</h3>
+      <dl className="op-controls">
+        {data.controls?.map(({ kind, enabled, issues, missing }) => (
+          <div key={kind}>
+            <dt>{label("control." + kind)}</dt>
+            <dd className="op-state">
+              {enabled ? <CheckCircle2 size={16} /> : <LockKeyhole size={16} />}
+              {label(enabled ? "control.on" : "control.off")}
+            </dd>
+            <dd>
+              {kind === "giftCard" && !issues.includes("payment") && !issues.includes("sharedPayment") && (
+                <strong>{label("control.linked")}{issues.length > 0 && " · "}</strong>
+              )}
+              {issues.map((code) => label("control." + code)).join(" · ")}
+              {!!missing.length && (
+                <p>{label("control.missing")}: {missing.map(label).join(", ")}</p>
+              )}
+            </dd>
+          </div>
+        ))}
+      </dl>
       <h3>{label("rules")}</h3>
       <p>{label("pending")}</p>
       <p>

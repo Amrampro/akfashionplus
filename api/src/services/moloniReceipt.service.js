@@ -7,6 +7,8 @@ import {
 } from "./moloni.service.js";
 import { fiscalSettings } from "./moloniFiscal.service.js";
 import { mainland, splitShipping } from "./moloniOperations.service.js";
+import { operationsAllowed } from "./moloniOperationControls.service.js";
+import { readOperationRules } from "../models/moloniOperations.model.js";
 import { saleMarginEvidence } from "../models/openingLot.model.js";
 
 export class InvoiceProblem extends Error {}
@@ -166,9 +168,15 @@ export async function receiptPlan(connection, job) {
   );
   const items = [];
   requireValue(!lines.some(i=>i.underReview), "operationsReview");
-  // An old generic FR approval is not an approval of the new operations.
-  if (order.shipping_total_eur || lines.some(i => i.item_type === "rental"))
-    requireValue(job.mode === "draft", "operationsReview");
+  const loadProposal = () => readOperationRules(companyId, connection);
+  if (job.mode !== "draft") {
+    const required = [];
+    if (order.shipping_total_eur) required.push("shipping");
+    if (lines.some(i => i.item_type === "rental")) required.push("rental");
+    if (lines.some(i => i.item_type === "rental" && i.rental_deposit_eur))
+      required.push("deposit");
+    requireValue(await operationsAllowed(required, settings, loadProposal), "operationsReview");
+  }
   const used=lines.filter(i=>i.condition_type==="second_hand" && i.item_type==="purchase");
   if(used.length) {
     requireValue(job.mode==="draft","specialCase");
@@ -249,7 +257,9 @@ export async function receiptPlan(connection, job) {
     "payment",
   );
   const date = new Date(order.paidAt).toISOString();
-  requireValue(!paid.some(p=>p.method==="gift_card"), "operationsReview");
+  if (paid.some(p => p.method === "gift_card"))
+    requireValue(job.mode === "issue" &&
+      await operationsAllowed(["giftCard"], settings, loadProposal), "operationsReview");
   const payments = paid.map((p) => {
     const paymentMethodId = Number(draft["payments." + p.method]);
     requireValue(
