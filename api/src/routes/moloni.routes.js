@@ -244,7 +244,7 @@ router.get("/operations", async (req, res) => {
   if (!Number.isInteger(page) || page < 1 || page > 100000 ||
       typeof search !== "string" || search.length > 80)
     return fail(res, 422, "moloni.invalid");
-  return ok(res, await listOperations(companyId, page, search.trim()));
+  return ok(res, await listOperations(companyId, page, search.trim(), req.query.scope === "deposits"));
 });
 
 const limitOperations=rateLimit({

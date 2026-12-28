@@ -186,7 +186,7 @@ export function rentalTiming({ status, collectedAt, returnedAt, paidAt }) {
   return lisbonDay.format(paidAt) === lisbonDay.format(returnedAt) ? "direct" : "review";
 }
 
-export function rentalAccount(item, entries, continental) {
+export function rentalAccount(item, entries, continental, supplementTaxable = continental) {
   if (!amount(item.gross) || !amount(item.deposit)) return null;
   const totals = { advance: 0, refund: 0, compensation: 0, supplement: 0 };
   for (const e of entries) {
@@ -214,12 +214,48 @@ export function rentalAccount(item, entries, continental) {
     entries,
     advanceVat: continental ? advanceVat : null,
     finalVat: continental ? normal(item.gross) - advanceVat : null,
-    supplementVat: continental
+    supplementVat: supplementTaxable
       ? entries
           .filter((e) => e.kind === "supplement")
           .reduce((n, e) => n + normal(e.amount), 0)
       : null,
     prepaid: item.paidAt < item.collectedAt || rentalTiming(item) === "prepaid",
+  };
+}
+
+// The original paid order is the receipt. A return ends custody of the item,
+// not the guarantee. Only evidenced movements reduce the deposit balance.
+export function depositLedger(item, account, stripe) {
+  const blocked = { state: "depositReview", actions: [], refunds: [] };
+  if (!account || !item.consistent || !item.settled || item.gift || item.discount ||
+      !Number.isSafeInteger(item.paidAt) || item.paidAt <= 0 ||
+      !amount(item.refunded) || (stripe?.total ?? 0) !== item.refunded || stripe?.invalid ||
+      !["paid", "partially_refunded", "refunded"].includes(item.paymentStatus) ||
+      (item.paymentStatus === "paid") !== (item.refunded === 0)) return blocked;
+  const cancelled = item.status === "cancelled" || item.orderStatus === "cancelled";
+  const ended = ["returned", "damaged", "lost"].includes(item.status) &&
+    Number.isSafeInteger(item.collectedAt) && item.collectedAt > 0 &&
+    Number.isSafeInteger(item.returnedAt) && item.returnedAt >= item.collectedAt;
+  if (!ended && !(cancelled && !item.collectedAt && !item.returnedAt)) {
+    if (!cancelled && ["reserved", "active", "overdue"].includes(item.status) &&
+        rentalTiming(item) === "prepaid" && !item.refunded && account.open === item.deposit)
+      return { ...blocked, state: "depositWaiting" };
+    return blocked;
+  }
+  const linked = new Set(account.entries.filter((e) => e.refundId).map((e) => e.refundId));
+  const refunds = (stripe?.options ?? []).filter((r) => r.available > 0 && !linked.has(r.id));
+  const unassigned = item.refunded > (stripe?.assigned ?? 0);
+  if (!account.open) {
+    if (unassigned && account.entries.some((e) => e.kind === "refund" && !e.refundId)) return blocked;
+    return { ...blocked, state: "closed" };
+  }
+  if (unassigned && !refunds.length) return blocked;
+  const actions = ["refund"];
+  if (ended && !cancelled && !unassigned && item.paymentStatus !== "refunded")
+    actions.push("compensation", "supplement");
+  return {
+    state: account.open === item.deposit ? "open" : "depositPartial",
+    actions, refunds,
   };
 }
 
@@ -333,17 +369,23 @@ export function prepareOperation(order, items, entries, rates = []) {
         { ...i, gross, paidAt: order.paidAt },
         entries.filter((e) => e.itemId === i.id),
         taxable && continental,
+        continental && !i.review && !i.gift && !order.discount && order.status !== "cancelled" &&
+          (taxable || (order.paymentStatus === "partially_refunded" && !order.stripe?.invalid &&
+            order.stripe?.assigned === order.refunded && order.stripe?.total === order.refunded)),
       );
-      if (
-        !row.account ||
-        i.status === "cancelled" ||
-        i.status === "not_applicable" ||
-        !Number.isSafeInteger(i.days) || i.days <= 0 ||
-        !Number.isSafeInteger(i.qty) || i.qty <= 0 ||
-        !amount(i.daily) || i.daily === 0 ||
-        i.days !== i.duration ||
-        i.qty * i.days * i.daily !== gross
-      )
+      const consistent = Number.isSafeInteger(i.days) && i.days > 0 &&
+        Number.isSafeInteger(i.qty) && i.qty > 0 && amount(i.daily) && i.daily > 0 &&
+        i.days === i.duration && i.qty * i.days * i.daily === gross;
+      // The guarantee is reviewed separately; it never prices the rental or freight.
+      if (row.account && deposit > 0) {
+        row.account.ledger = depositLedger({
+          ...i, consistent, settled: continental && order.paid === order.total,
+          paidAt: order.paidAt, refunded: order.refunded, discount: order.discount,
+          paymentStatus: order.paymentStatus, orderStatus: order.status,
+        }, row.account, order.stripe);
+        if (row.account.ledger.state === "depositReview") row.account.supplementVat = null;
+      }
+      if (!row.account || i.status === "cancelled" || i.status === "not_applicable" || !consistent)
         review = true;
     }
     rows.push(row);
@@ -415,6 +457,9 @@ export function validEntry(data) {
   return (
     data &&
     ["advance", "refund", "compensation", "supplement"].includes(data.kind) &&
+    (data.kind === "advance" || data.confirmed === true) &&
+    (data.refundId == null || (data.kind === "refund" &&
+      Number.isSafeInteger(data.refundId) && data.refundId > 0)) &&
     Number.isSafeInteger(data.itemId) &&
     data.itemId > 0 &&
     amount(data.amount) &&
@@ -423,9 +468,11 @@ export function validEntry(data) {
     typeof data.reason === "string" &&
     data.reason.trim().length >= 3 &&
     data.reason.length <= 500 &&
-    typeof data.reference === "string" &&
-    data.reference.trim().length >= 2 &&
-    data.reference.length <= 100
+    (data.refundId != null ||
+      (typeof data.reference === "string" &&
+        !/^stripe\s*#/i.test(data.reference.trim()) &&
+        data.reference.trim().length >= 2 &&
+        data.reference.length <= 100))
   );
 }
 

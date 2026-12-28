@@ -1,4 +1,5 @@
 import { transaction } from "../config/database.js";
+import { depositRefunds, incomeRefund } from "./depositRefunds.model.js";
 
 // The report follows the delivery cohort: later refunds and returns restate the
 // original delivery. A refund alone never puts an item back into inventory.
@@ -28,6 +29,8 @@ const deliveredLines = `
     FROM delivered d WHERE COALESCE(handed_at,legacy_at) IS NOT NULL
   )
   SELECT d.order_id,d.order_number,d.item_id,d.variant_id,d.product_name,d.sku,d.item_type,
+    EXISTS (SELECT 1 FROM order_items ri WHERE ri.order_id=d.order_id AND ri.item_type='rental'
+      AND ri.rental_deposit_eur>0) AS has_deposit,
     d.quantity,d.unit_price_eur,d.rental_days,d.gross,d.payment_status,
     d.discount_total_eur,d.shipping_total_eur,d.refunded_total_eur,
     DATE_FORMAT(d.delivery,'%Y-%m-%d') AS day,
@@ -190,19 +193,16 @@ function totals(b) {
 
 // Use cumulative shares so rounding and mixed orders never duplicate a charge.
 // The shipping charge belongs to the first actual handover, not every item.
-function addSales(rows, months, { from, to }) {
+function addSales(rows, months, { from, to }, deposits) {
   const sales = [];
   for (const { header, items, gross } of groupOrders(rows).values()) {
     const shipping = cents(header.shipping_total_eur);
     const discount = Math.min(gross, cents(header.discount_total_eur));
     const billed = gross - discount + shipping;
-    const refund =
-      header.payment_status === "refunded"
-        ? billed
-        : cents(header.refunded_total_eur);
-    const unresolved =
-      (header.payment_status === "partially_refunded" && !refund) ||
-      refund > billed;
+    const verified = incomeRefund(header.payment_status, billed,
+      cents(header.refunded_total_eur), deposits.get(header.order_id), header.has_deposit);
+    const unresolved = verified === null;
+    const refund = verified ?? 0;
     let previous = 0,
       netPrevious = 0,
       first = true;
@@ -348,7 +348,9 @@ export async function financeReport(period, format = null) {
   const categories = new Map();
   return transaction(async (c) => {
     const read = async (sql) => (await c.execute(sql, { from, to }))[0];
-    const sales = addSales(await read(deliveredLines), months, period);
+    const lines = await read(deliveredLines);
+    const ids = [...new Set(lines.filter((l) => l.has_deposit).map((l) => l.order_id))];
+    const sales = addSales(lines, months, period, await depositRefunds(c, ids));
     for (const row of await read(periodQueries.expenses)) {
       const b = months.get(row.month);
       b.expense += cents(row.net);

@@ -2,7 +2,9 @@ import { db, transaction } from "../config/database.js";
 import { withInvoiceLock } from "../services/moloniIssuance.service.js";
 import { operationControls } from "../services/moloniOperationControls.service.js";
 import { saleMarginEvidence } from "./openingLot.model.js";
+import { depositRefunds } from "./depositRefunds.model.js";
 import {
+  depositLedger,
   mainland,
   operations,
   prepareOperation,
@@ -146,9 +148,10 @@ const country =
 const billing =
   "EXISTS (SELECT 1 FROM order_billing ob WHERE ob.order_id=o.id AND TRIM(ob.vat)<>'')";
 const entriesSql = `SELECT order_item_id AS itemId,kind,amount_cents AS amount,reference,reason,
+ recorded_by AS actor,(SELECT a.refund_id FROM moloni_deposit_refunds a WHERE a.entry_id=moloni_rental_entries.id) AS refundId,
  UNIX_TIMESTAMP(recorded_at)*1000 AS recordedAt FROM moloni_rental_entries WHERE company_id=?`;
 
-export function listOperations(companyId, page, search) {
+export function listOperations(companyId, page, search, depositsOnly = false) {
   return transaction(async (c) => {
     const [orders] = await c.execute(
       `SELECT o.id,o.order_number AS reference,o.status,o.payment_status AS paymentStatus,
@@ -162,6 +165,7 @@ export function listOperations(companyId, page, search) {
           AND p.method='gift_card' AND p.status='succeeded'),0) AS giftCard
        FROM orders o ${reviewBranch}
        WHERE o.payment_status IN ('paid','partially_refunded','refunded')
+       ${depositsOnly ? "AND EXISTS (SELECT 1 FROM order_items ri WHERE ri.order_id=o.id AND ri.item_type='rental' AND ri.rental_deposit_eur>0)" : ""}
        ${search ? "AND LOCATE(?,o.order_number)>0" : ""}
        ORDER BY o.id DESC LIMIT 11 OFFSET ${(page - 1) * 10}`,
       search ? [companyId, search] : [companyId],
@@ -234,6 +238,10 @@ export function listOperations(companyId, page, search) {
       i.review = reviews.get(i.id);
     }
     const rentals = items.filter((i) => i.type === "rental").map((i) => i.id);
+    if (rentals.length) {
+      const refunds = await depositRefunds(c, ids);
+      for (const order of orders) order.stripe = refunds.get(order.id);
+    }
     const [entries] = rentals.length
       ? await c.query(entriesSql + " AND order_item_id IN (?) ORDER BY id", [
           companyId,
@@ -268,7 +276,8 @@ export async function registerEntry(companyId, actor, data) {
           ROUND(i.rental_deposit_eur*100) AS deposit,i.rental_status AS status,
           UNIX_TIMESTAMP(i.rental_picked_up_at)*1000 AS collectedAt,
           UNIX_TIMESTAMP(i.rental_returned_at)*1000 AS returnedAt,
-          o.discount_total_eur AS discount,o.refunded_total_eur AS refunded,
+          i.order_id AS orderId,i.is_gift AS gift,o.discount_total_eur AS discount,
+          ROUND(o.refunded_total_eur*100) AS refunded,
           o.paid_total_eur=o.total_eur AS settled,
           i.rental_days=DATEDIFF(i.rental_end_date,i.rental_start_date)
             AND i.rental_days>0 AND i.quantity>0 AND i.rental_price_per_day_eur>0
@@ -298,13 +307,17 @@ export async function registerEntry(companyId, actor, data) {
           rentalTiming(item) !== "prepaid")
       )
         return false;
-      if (
-        ["compensation", "supplement"].includes(data.kind) &&
-        (!["returned", "damaged", "lost"].includes(item.status) ||
-          item.paymentStatus === "refunded")
-      )
-        return false;
-      await c.execute(
+      if (data.kind !== "advance") {
+        // The parent order lock serializes splits across different rental items.
+        const stripe = (await depositRefunds(c, [item.orderId], true)).get(item.orderId);
+        const ledger = depositLedger(item, rentalAccount(item, entries, true), stripe);
+        if (!ledger.actions.includes(data.kind)) return false;
+        if (data.refundId != null || ledger.refunds.length) {
+          const option = ledger.refunds.find((r) => r.id === data.refundId);
+          if (!option || data.amount > option.available) return false;
+        }
+      }
+      const [saved] = await c.execute(
         `INSERT INTO moloni_rental_entries
         (company_id,order_item_id,kind,amount_cents,reference,reason,recorded_by)
         VALUES (?,?,?,?,?,?,?)`,
@@ -313,11 +326,14 @@ export async function registerEntry(companyId, actor, data) {
           data.itemId,
           data.kind,
           data.amount,
-          data.reference.trim(),
+          data.refundId ? "Stripe #" + data.refundId : data.reference.trim(),
           data.reason.trim(),
           actor,
         ],
       );
+      if (data.refundId)
+        await c.execute("INSERT INTO moloni_deposit_refunds (entry_id,refund_id) VALUES (?,?)",
+          [saved.insertId, data.refundId]);
       return true;
     });
   } catch (e) {

@@ -1,6 +1,6 @@
 import "dotenv/config";
 import { db } from "../src/config/database.js";
-import { readOperationRules } from "../src/models/moloniOperations.model.js";
+import { listOperations, readOperationRules } from "../src/models/moloniOperations.model.js";
 import { operationControls } from "../src/services/moloniOperationControls.service.js";
 import { openingReviewChecks } from "../src/models/openingLot.model.js";
 import {
@@ -468,18 +468,26 @@ async function checkTaxCodes() {
   if (!check(companyId && keyStatus === "configured" && process.env.DB_NAME && process.env.DB_USER,
     "Configuration du controle fiscal")) return;
   const [[marker]] = await db.execute(
-    "SELECT COUNT(*) AS n FROM schema_migrations WHERE version IN ('commercial_020','commercial_021')",
+    "SELECT COUNT(*) AS n FROM schema_migrations WHERE version IN ('commercial_020','commercial_021','commercial_022')",
   );
-  if (!check(Number(marker?.n) === 2, "Migrations commercial_020 et commercial_021")) return;
+  if (!check(Number(marker?.n) === 3, "Migrations commercial_020 a commercial_022")) return;
   await db.execute(`SELECT o.is_gift, i.is_gift, g.status, g.value_aoa, g.processed_at
     FROM order_gifts g JOIN order_items i ON i.id=g.order_item_id JOIN orders o ON o.id=i.order_id LIMIT 0`);
   await db.execute("SELECT branch_id,total_operations,total_aoa FROM v_pending_order_gifts LIMIT 0");
   console.log("[AKF-DB] commercial_021 : commandes, cadeaux et vue des retraits OK");
   await db.execute("SELECT kind,amount_cents FROM moloni_rental_entries LIMIT 0");
+  await db.execute(`SELECT e.recorded_by,r.amount_eur,r.failed_at FROM moloni_deposit_refunds a
+    JOIN moloni_rental_entries e ON e.id=a.entry_id JOIN stripe_payment_refunds r ON r.id=a.refund_id LIMIT 0`);
+  console.log("[AKF-DB] commercial_022 : registre des cautions et rapprochement Stripe OK");
   await db.execute("SELECT rental_picked_up_at,rental_returned_at,rental_price_per_day_eur,rental_deposit_eur FROM order_items LIMIT 0");
   await db.execute("SELECT subject,treatment FROM moloni_tax_reviews LIMIT 0");
   const saved = await readOperationRules(companyId);
   const before = await invoicePolicy(companyId);
+  const deposits = await listOperations(companyId, 1, "", true);
+  if (!check(deposits.items.every((o) => o.rows.some((r) =>
+    r.kind === "rental" && r.deposit > 0)), "Lecture du registre des cautions")) return;
+  console.log("[AKF-DB] Registre des cautions accessible | quatre traitements desactives :",
+    saved.controls.length === 4 && saved.controls.every((op) => !op.enabled));
   console.log("[AKF-DB] Lecture des regles OK | emission existante :", before.policy.status);
   const remote = await readMoloniFiscalData();
   if (!remote.data || remote.data.companyId !== companyId) {
@@ -536,9 +544,9 @@ async function inspect() {
   if (!validCompany || !key) return;
   if (!check(env.DB_NAME && env.DB_USER, "Base de donnees explicite")) return;
   const [markers] = await db.execute(
-    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015','commercial_016','commercial_017','commercial_018','commercial_019','commercial_020','commercial_021')",
+    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015','commercial_016','commercial_017','commercial_018','commercial_019','commercial_020','commercial_021','commercial_022')",
   );
-  if (!check(markers.length === 8, "Migrations commercial_014 a commercial_021")) return;
+  if (!check(markers.length === 9, "Migrations commercial_014 a commercial_022")) return;
   const { policy, issueApproved } = await invoicePolicy(companyId);
   if (mode === "issue")
     check(policy.serverReady, "Autorisation pour cette entreprise et cette version fiscale");

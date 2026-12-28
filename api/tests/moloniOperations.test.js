@@ -4,7 +4,10 @@ import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import mysql from "mysql2/promise";
 import { db } from "../src/config/database.js";
+import { depositRefunds, incomeRefund } from "../src/models/depositRefunds.model.js";
 import {
+  depositLedger,
+  validEntry,
   eligibleReason,
   reasons,
   market,
@@ -284,6 +287,58 @@ test("a handover alone does not close a rental and a delayed settlement needs re
     assert.equal(rentalTiming({ ...item, ...change }), "review");
 });
 
+test("a paid guarantee stays open until documented and is never part of the rent", () => {
+  const item = { id: 8, type: "rental", status: "returned", total: 32300, deposit: 20000,
+    collectedAt: 300, returnedAt: 400, days: 1, duration: 1, daily: 12300, qty: 1 };
+  const order = { ...pt, paid: 32300, total: 32300, refunded: 0 };
+  const read = (updates, events = [], overrides = {}) =>
+    prepareOperation({ ...order, ...overrides }, [{ ...item, ...updates }], events).rows[0];
+  const active = read({ status: "active", returnedAt: null });
+  assert.equal(active.account.ledger.state, "depositWaiting");
+  assert.deepEqual(active.account.ledger.actions, []);
+  assert.deepEqual([active.vat, active.account.open], [2300, 20000]);
+  for (const change of [{ returnedAt: null }, { daily: 12000 }, { gift: true }])
+    assert.deepEqual(read(change).account.ledger.actions, []);
+  for (const change of [{ paid: 15000 }, { country: "AO" }, { postalCode: "9000-020" }])
+    assert.deepEqual(read({}, [], change).account.ledger.actions, []);
+  assert.deepEqual(read({status: "cancelled", collectedAt: null, returnedAt: null}).account.ledger.actions, ["refund"]);
+  const movements = [{ itemId: 8, kind: "refund", amount: 15000 }];
+  assert.equal(read({}, movements).account.ledger.state, "depositPartial");
+  movements.push({ itemId: 8, kind: "compensation", amount: 2540 });
+  movements.push({ itemId: 8, kind: "supplement", amount: 2460 });
+  const done = read({ status: "damaged" }, movements).account;
+  assert.equal(done.ledger.state, "closed");
+  assert.deepEqual(done.ledger.actions, []);
+  assert.deepEqual([done.supplementVat, done.open, done.final], [460, 0, 12300]);
+});
+
+test("evidence, positive amount, explicit qualification and traceable refund are required", () => {
+  const entry = { itemId: 3, version: 0, kind: "compensation", reason: "damage",
+    amount: 200, reference: "CS-15", confirmed: true };
+  assert.ok(validEntry(entry));
+  for (const patch of [{confirmed:false},{reason:" "},{reference:" "},{amount:0},
+    {refundId:1},{reference:"Stripe #1"},{kind:"refund",refundId:-1}])
+    assert.equal(validEntry({...entry,...patch}), false);
+  const item = {status:"lost",settled:true,consistent:true,paidAt:1,collectedAt:2,
+    returnedAt:3,paymentStatus:"partially_refunded",deposit:20000,refunded:5000};
+  const account = rentalAccount({...item,gross:12300},[],true);
+  assert.deepEqual(depositLedger(item, account).actions, []);
+  const state = {total:5000,assigned:0,options:[{id:5,available:5000}]};
+  assert.deepEqual(depositLedger(item, account, state).actions, ["refund"]);
+  assert.deepEqual(depositLedger(item, account, {...state,invalid:true}).actions, []);
+});
+
+test("financial report does not charge a returned deposit against rental income", () => {
+  const state = { total: 20000, assigned: 20000 };
+  const net = (s) => incomeRefund("partially_refunded",12300,20000,s,true);
+  assert.equal(net(state), 0);
+  assert.equal(net({...state, assigned:10000}), null);
+  assert.equal(net({...state,invalid:true}), null);
+  assert.equal(net(undefined), null);
+  assert.equal(incomeRefund("partially_refunded",12300,2300,undefined,false),2300);
+  assert.equal(incomeRefund("refunded",12300,32300,state,true),12300);
+});
+
 test("advance VAT comes off only once; compensation, service and deposit refund stay separate", () => {
   const item = { gross: 12300, deposit: 20000, paidAt: 1, collectedAt: 2 };
   const events = [
@@ -406,7 +461,7 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
     CREATE TABLE payments(id INT PRIMARY KEY,purpose TEXT,method TEXT,order_id INT,status TEXT,amount_eur INT,gift_card_id INT);
     INSERT INTO payments VALUES (1,'gift_card_purchase','stripe',NULL,'succeeded',50,7),
       (2,'order','gift_card',2,'succeeded',25,7);
-    CREATE TABLE stripe_payment_refunds(payment_id INT,failed_at DATETIME);
+    CREATE TABLE stripe_payment_refunds(id BIGINT UNSIGNED PRIMARY KEY,payment_id INT,failed_at DATETIME,amount_eur DECIMAL(12,2));
     CREATE TABLE moloni_fiscal_settings(company_id INT PRIMARY KEY,revision INT,catalog JSON,draft JSON,saved_at DATETIME);
     INSERT INTO moloni_fiscal_settings VALUES(1,2,'{"zone":"PT","vat":[{"id":1,"value":23}],"exemptions":[{"code":"M13"}]}','{}',NOW());
     CREATE TABLE schema_migrations(version VARCHAR(60) PRIMARY KEY);
@@ -417,6 +472,9 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
   );
   await pool.query(sql);
   await pool.query(sql);
+  const deposits = await readFile(new URL("../migrations/commercial_022.sql", import.meta.url), "utf8");
+  await pool.query(deposits);
+  await pool.query(deposits);
   await t.test(
     "draft is scoped to the current revision, does not overwrite approvals, flags absent codes",
     async () => {
@@ -463,6 +521,7 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
           amount: 15000,
           reason: "test refund",
           reference: "R1",
+          confirmed: true,
           ...data,
         });
       assert.deepEqual(
@@ -473,6 +532,8 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
         (await listOperations(1, 1, "PT1")).items[0].rows[0].account;
       const a = await rental();
       assert.equal(a.open, 5000);
+      assert.equal(a.ledger.state, "depositPartial");
+      assert.equal(await save({version:1,kind:"compensation",amount:5000,reference:"C1",confirmed:false}),false);
       assert.equal(
         await save({
           version: 1,
@@ -507,6 +568,7 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
         }),
       );
       const b = await rental();
+      assert.equal(b.ledger.state, "closed");
       assert.deepEqual([b.finalVat, b.final, b.open], [1150, 6150, 0]);
       assert.equal(b.documents.pendingAdvance, 6150);
       assert.equal(await save({ version: 3, kind: "advance", reference: "A1", amount: 6150 }), false);
@@ -516,6 +578,37 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
       assert.deepEqual([final.final, final.finalVat, final.documents.finalReady], [0, 0, true]);
     },
   );
+  await t.test("confirmed Stripe refund is shared once, only on the correct order; failure freezes the ledger", async () => {
+    await pool.query(`
+      INSERT INTO orders VALUES (3,'PT3','paid','partially_refunded','delivery',NULL,'PT','1000-001','2027-01-02',0,0,250,646,646,0);
+      INSERT INTO order_items SELECT 3,3,product_id,product_name,item_type,condition_type,is_gift,line_total_eur,
+        rental_deposit_eur,rental_status,rental_days,rental_start_date,rental_end_date,rental_price_per_day_eur,
+        quantity,rental_picked_up_at,rental_returned_at FROM order_items WHERE id=1;
+      INSERT INTO order_items SELECT 4,3,product_id,product_name,item_type,condition_type,is_gift,line_total_eur,
+        rental_deposit_eur,rental_status,rental_days,rental_start_date,rental_end_date,rental_price_per_day_eur,
+        quantity,rental_picked_up_at,rental_returned_at FROM order_items WHERE id=1;
+      INSERT INTO payments VALUES (3,'order','stripe',3,'succeeded',646,NULL),(4,'order','stripe',2,'succeeded',123,NULL);
+      INSERT INTO stripe_payment_refunds VALUES (5,3,NULL,250),(6,3,NOW(),100),(7,4,NULL,100);`);
+    const read = async () => (await listOperations(1,1,"PT3",true)).items[0].rows;
+    assert.equal((await listOperations(1,1,"AO2",true)).items.length,0);
+    assert.deepEqual((await read())[0].account.ledger.refunds,[{id:5,available:25000}]);
+    const save = (itemId,amount,refundId) => registerEntry(1,1,{itemId,amount,refundId,
+      version:0,reason:"documented",confirmed:true,kind:"refund",reference:"proof"});
+    for (const id of [undefined,6,7]) assert.equal(await save(3,10000,id),false);
+    const result = await Promise.all([save(3,20000,5),save(4,20000,5)]);
+    assert.equal(result.filter(Boolean).length,1);
+    const other = result[0] ? 4 : 3;
+    assert.equal(await save(other,5001,5),false);
+    assert.ok(await save(other,5000,5));
+    const state = (await depositRefunds(pool,[3])).get(3);
+    assert.deepEqual([state.total,state.assigned,state.invalid],[25000,25000,false]);
+    assert.equal(incomeRefund("partially_refunded",24600,25000,state,true),0);
+    const rows = await read();
+    assert.deepEqual(rows.map((r)=>r.account.open).sort(),[0,15000]);
+    assert.ok(rows.every((r)=>r.account.entries[0].reference==="Stripe #5"));
+    await pool.query("UPDATE stripe_payment_refunds SET failed_at=NOW() WHERE id=5; UPDATE orders SET payment_status='paid',refunded_total_eur=0 WHERE id=3");
+    assert.ok((await read()).every((r)=>r.account.ledger.state==="depositReview" && !r.account.ledger.actions.length));
+  });
   await t.test("gift destination is the actual counter, never inferred from payment or checkout defaults", async () => {
     await pool.query(`
       UPDATE orders SET is_gift=1, shipping_country_code='PT' WHERE id=2;

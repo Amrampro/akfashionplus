@@ -150,6 +150,7 @@ test("opening stock integration", { skip: !port }, async (t) => {
     CREATE TABLE purchase_invoice_items (id BIGINT UNSIGNED, product_variant_id BIGINT UNSIGNED,
       PRIMARY KEY (id,product_variant_id));
     CREATE TABLE purchase_invoices ${ref};
+    CREATE TABLE stripe_payment_refunds ${ref};
     CREATE TABLE expenses ${ref}; CREATE TABLE stock_adjustments ${ref};
     CREATE TABLE inventory_movements(id BIGINT UNSIGNED PRIMARY KEY, movement_type ENUM('sale','company_resale','adjustment') NOT NULL);
     INSERT INTO inventory_movements VALUES (30,'company_resale'),(31,'sale'),(32,'adjustment');
@@ -185,8 +186,8 @@ test("opening stock integration", { skip: !port }, async (t) => {
       await pool.query(
         "INSERT INTO schema_migrations VALUES ('commercial_014')",
       );
-      assert.match(migration(), /Backup:.*\s+Applied: commercial_015\s+Applied: commercial_016\s+Applied: commercial_017\s+Applied: commercial_018\s+Applied: commercial_019\s+Applied: commercial_020\s+Applied: commercial_021/);
-      assert.match(migration(), /Already applied: commercial_021/);
+      assert.match(migration(), /Backup:.*\s+Applied: commercial_015\s+Applied: commercial_016\s+Applied: commercial_017\s+Applied: commercial_018\s+Applied: commercial_019\s+Applied: commercial_020\s+Applied: commercial_021\s+Applied: commercial_022/);
+      assert.match(migration(), /Already applied: commercial_022/);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_rental_entries"))[0], []);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_operation_drafts"))[0], []);
       assert.deepEqual((await pool.query("SELECT * FROM moloni_saft_deliveries"))[0], []);

@@ -6791,6 +6791,21 @@ textarea:focus {
   grid-template-columns: minmax(0, 2fr) minmax(110px, 1fr) minmax(125px, 1fr);
   font-variant-numeric: tabular-nums;
 }
+.op-deposit {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+.op-deposit dt { font-size: 0.85rem; }
+.op-deposit dd { margin: 4px 0 0; font-weight: 700; font-variant-numeric: tabular-nums; }
+.op-rental .op-deposit-confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-block: 12px;
+}
+.op-rental .op-deposit-confirm input { flex: 0 0 18px; width: 18px; height: 18px; min-height: 0; }
 .op-rental {
   border-left: 3px solid var(--ak-gold);
   padding-left: 14px;

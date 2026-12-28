@@ -49,6 +49,7 @@ export type Draft = {
   }[];
 };
 type Entry = {
+  actor: number;
   kind: string;
   amount: number;
   reason: string;
@@ -57,6 +58,14 @@ type Entry = {
 };
 type Account = {
   open: number;
+  refund: number;
+  compensation: number;
+  supplement: number;
+  ledger?: {
+    state: string;
+    actions: string[];
+    refunds: { id: number; available: number }[];
+  };
   advance: number;
   final: number;
   advanceVat: number | null;
@@ -585,20 +594,24 @@ function Rental({
   setLocked,
   refresh,
   editable,
+  depositsOnly = false,
 }: Props & {
   item: Item;
   account: Account;
   refresh: () => void;
   editable: boolean;
+  depositsOnly?: boolean;
 }) {
   const { t, money, label, date } = useLabels();
   const [kind, setKind] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const docs = account.documents;
+  const docs = depositsOnly ? null : account.documents;
+  const ledger = account.ledger;
+  const refunds = kind === "refund" ? ledger?.refunds ?? [] : [];
   const options = [
     ...(docs && docs.pendingAdvance > 0 ? ["advance"] : []),
-    ...(account.open > 0 ? ["refund", "compensation", "supplement"] : []),
+    ...(ledger?.actions ?? []),
   ];
   async function submit(form: HTMLFormElement) {
     if (busy || !kind) return;
@@ -606,15 +619,17 @@ function Rental({
     const raw = String(input.get("amount")).trim();
     const [units, fraction = ""] = raw.split(/[.,]/);
     const amount = Number(units) * 100 + Number(fraction.padEnd(2, "0"));
+    const refund = refunds.find((r) => r.id === Number(input.get("refundId")));
     if (
       !/^\d{1,10}([.,]\d{1,2})?$/.test(raw) ||
       amount <= 0 ||
-      amount > (kind === "advance" ? account.final : account.open)
+      amount > (kind === "advance" ? account.final : account.open) ||
+      (refunds.length > 0 && (!refund || amount > refund.available))
     ) {
       setError("moloni.ops.conflict");
       return;
     }
-    const reference = String(input.get("reference")).trim();
+    const reference = refund ? "Stripe #" + refund.id : String(input.get("reference") ?? "").trim();
     if (
       !window.confirm(
         [
@@ -632,6 +647,8 @@ function Rental({
       await post(base + "/entries", {
         companyId,
         itemId: item.id,
+        refundId: refund?.id,
+        confirmed: input.has("confirmed"),
         kind,
         amount,
         reference,
@@ -639,6 +656,8 @@ function Rental({
         version: account.entries.length,
       });
       setLocked(false);
+      setKind("");
+      setBusy(false);
       refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : "moloni.unavailable");
@@ -677,23 +696,30 @@ function Rental({
             <p>{label(docs.pendingAdvance ? "needsAdvance" : "awaitReturn")}</p>
           )}
         </div>
-      ) : <p>{label("review")}</p>}
-      {item.deposit > 0 && (
+      ) : !depositsOnly && <p>{label("review")}</p>}
+      {item.deposit > 0 && ledger && (
         <div>
-          {label("deposit")} : {money(item.deposit)} ·{" "}
-          <b>
-            {account.open
-              ? label("open") + " " + money(account.open)
-              : label("closed")}
-          </b>
-          {!!account.supplementVat &&
-            " · " + label("supplementVat") + " " + money(account.supplementVat)}
+          <strong>{label(ledger.state)}</strong>
+          <dl className="op-deposit">
+            {(["deposit", "refund", "compensation", "supplement", "open"] as const).map((field) => (
+              <div key={field}>
+                <dt>{label(field === "open" ? "depositBalance" : field)}</dt>
+                <dd>{field === "open" && ledger.state === "depositReview"
+                  ? label("review")
+                  : money(field === "deposit" ? item.deposit : account[field])}</dd>
+              </div>
+            ))}
+          </dl>
+          {account.supplement > 0 && (
+            <p>{label("supplementVat")} : {account.supplementVat == null
+              ? label("review") : money(account.supplementVat)}</p>
+          )}
         </div>
       )}
-      {account.entries.map((e) => (
+      {account.entries.filter((e) => !depositsOnly || e.kind !== "advance").map((e) => (
         <p key={e.reference}>
           {date(e.recordedAt)} · {label(e.kind)} · {money(e.amount)} ·{" "}
-          {e.reference} · {e.reason}
+          {e.reference} · {e.reason} · {label("depositActor")} #{e.actor}
         </p>
       ))}
       {options.length > 0 && !kind && (
@@ -710,6 +736,7 @@ function Rental({
       )}
       {kind && (
         <form
+          key={kind}
           onSubmit={(e) => {
             e.preventDefault();
             void submit(e.currentTarget);
@@ -721,7 +748,7 @@ function Rental({
               <select
                 value={kind}
                 disabled={busy}
-                onChange={(e) => setKind(e.target.value)}
+                onChange={(e) => { setKind(e.target.value); setError(""); }}
               >
                 {options.map((k) => (
                   <option key={k} value={k}>
@@ -739,7 +766,17 @@ function Rental({
                 disabled={busy}
               />
             </label>
-            <label>
+            {refunds.length ? (
+              <label>
+                {label("depositStripe")}
+                <select required disabled={busy} name="refundId" defaultValue="">
+                  <option value="" disabled>{label("depositStripe")}</option>
+                  {refunds.map((r) => (
+                    <option key={r.id} value={r.id}>Stripe #{r.id} · {money(r.available)}</option>
+                  ))}
+                </select>
+              </label>
+            ) : <label>
               {label("reference")}
               <input
                 name="reference"
@@ -748,7 +785,7 @@ function Rental({
                 maxLength={100}
                 disabled={busy}
               />
-            </label>
+            </label>}
             <label>
               {label("justification")}
               <input
@@ -760,6 +797,12 @@ function Rental({
               />
             </label>
           </div>
+          {kind !== "advance" && (
+            <label className="op-deposit-confirm">
+              <input name="confirmed" type="checkbox" required disabled={busy} />
+              {label(refunds.length ? "confirmStripe" : "confirm_" + kind)}
+            </label>
+          )}
           {error && <p role="alert">{t[error] || t["moloni.unavailable"]}</p>}
           <div className="supplier-actions">
             <button
@@ -786,6 +829,7 @@ function Rental({
 export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
   const { t, label, money, date, percent } = useLabels();
   const [tab, setTab] = useState("orders");
+  const depositsOnly = tab === "deposits";
   const [editing, setEditing] = useState(false);
   const [version, setVersion] = useState(0);
   const [page, setPage] = useState(1);
@@ -795,8 +839,8 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
     setLocked(value);
   };
   const { data, error } = useAdminData<List>(
-    tab === "orders"
-      ? base + "?page=" + page + "&search=" + encodeURIComponent(search)
+    tab !== "rules"
+      ? base + "?scope=" + tab + "&page=" + page + "&search=" + encodeURIComponent(search)
       : "",
     version,
   );
@@ -814,12 +858,12 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
   return (
     <section className="op-review">
       <div className="finance-switch">
-        {["orders", "rules"].map((k) => (
+        {["orders", "deposits", "rules"].map((k) => (
           <button
             key={k}
             disabled={editing}
             aria-pressed={tab === k}
-            onClick={() => setTab(k)}
+            onClick={() => { setTab(k); setPage(1); setSearch(""); }}
           >
             {label(k)}
           </button>
@@ -829,11 +873,12 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
         <DraftRules companyId={companyId} setLocked={lock} />
       ) : (
         <>
-          <p className="moloni-message">{label("preview")}</p>
+          <p className="moloni-message">{label(depositsOnly ? "depositNote" : "preview")}</p>
           {catalog.error && (
             <p role="alert">{t[catalog.error] || t["moloni.unavailable"]}</p>
           )}
           <form
+            key={tab}
             className="supplier-actions"
             onSubmit={(e) => {
               e.preventDefault();
@@ -874,14 +919,14 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
           ) : !data ? (
             <p>{t["moloni.loading"]}</p>
           ) : data.items.length === 0 ? (
-            <p>{t["moloni.special.empty"]}</p>
+            <p>{depositsOnly ? label("depositEmpty") : t["moloni.special.empty"]}</p>
           ) : (
             data.items.map((order) => (
               <article key={order.id} className="admin-panel">
                 <div className="moloni-meta">
                   <strong>
                     {order.reference} · {order.country} · {label(order.market)}{" "}
-                    · {money(order.total)}
+                    {!depositsOnly && " · " + money(order.total)}
                   </strong>
                   {!!order.paidAt && <span>{date(order.paidAt)}</span>}
                 </div>
@@ -892,16 +937,18 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
                     )}
                   </p>
                 )}
-                {order.review && <p>{label("check")}</p>}
-                {order.rows.map((item) => (
+                {order.review && !depositsOnly && <p>{label("check")}</p>}
+                {order.rows.filter((item) => !depositsOnly || item.deposit > 0).map((item) => (
                   <div key={item.id}>
                     <div className="op-row">
                       <b>
                         {item.gift && label("gift") + " · "}{label(item.kind)} · {item.name}
                         {item.category && " · " + item.category}
                       </b>
-                      <span>{money(item.gross)}</span>
-                      <span>{fiscal(item)}</span>
+                      {depositsOnly ? <span>#{item.id}</span> : <>
+                        <span>{money(item.gross)}</span>
+                        <span>{fiscal(item)}</span>
+                      </>}
                     </div>
                     {item.kind === "second_hand" && (
                       <small>
@@ -914,7 +961,7 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
                         {money(item.marginWithShipping ?? item.margin)}
                       </p>
                     )}
-                    <TaxReview
+                    {!depositsOnly && <TaxReview
                       companyId={companyId}
                       draft={catalog.data}
                       setLocked={lock}
@@ -925,9 +972,11 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
                       country={order.country}
                       previous={item.review}
                       disabled={editing || order.review}
-                    />
+                    />}
+                    {depositsOnly && !item.account && <p>{label("depositReview")}</p>}
                     {item.account && (
                       <Rental
+                        depositsOnly={depositsOnly}
                         companyId={companyId}
                         setLocked={lock}
                         item={item}
@@ -942,7 +991,7 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
                     )}
                   </div>
                 ))}
-                {order.shipping.map((line) => (
+                {!depositsOnly && order.shipping.map((line) => (
                   <div className="op-row" key={line.kind + ":" + line.rate}>
                     <b>
                       {t["moloni.fiscal.shipping"]} · {label(line.kind)}
@@ -951,13 +1000,13 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
                     <span>{line.marginPreview ? label("shippingMargin") : fiscal(line)}</span>
                   </div>
                 ))}
-                {order.shippingTotal > 0 && !order.shipping.length && (
+                {!depositsOnly && order.shippingTotal > 0 && !order.shipping.length && (
                   <p>
                     {t["moloni.fiscal.shipping"]} : {money(order.shippingTotal)}{" "}
                     · {label("review")}
                   </p>
                 )}
-                {order.cards.map((card, index) => (
+                {!depositsOnly && order.cards.map((card, index) => (
                   <p key={index}>
                     {label("cardUse")} : {money(card.amount)} ·{" "}
                     {label(card.treatment)}
