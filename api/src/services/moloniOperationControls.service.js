@@ -102,15 +102,18 @@ export function operationControls(settings, proposal, env = process.env) {
     }
     if (!env[control.approval]) issues.push("approval");
     else if (!current || env[control.approval] !== token) issues.push("mismatch");
-    if (control.start && lisbonMidnight(env[control.start]) === null)
-      issues.push("startDate");
+    const startsAt = lisbonMidnight(env[control.start]);
+    if (startsAt === null) issues.push("startDate");
     if (!control.released) issues.push("workflow");
     const services = Object.entries(documentServices)
       .filter(([, service]) => service.control === kind)
       .map(([key, {type, reference}]) => ({
         key, type, reference, productId: serviceBinding(settings, proposal, key, env)?.productId ?? null,
       }));
-    return { kind, missing, issues, services, enabled: !issues.length && !missing.length };
+    const enabled = !issues.length && !missing.length;
+    return { kind, missing, issues, services, enabled,
+      startDate: startsAt === null ? null : env[control.start],
+      scheduled: enabled && Date.now() < startsAt };
   });
 }
 
@@ -122,7 +125,7 @@ export async function operationsAllowed(kinds, settings, loadProposal, paidAt) {
     const control = controls[kind];
     const start = lisbonMidnight(process.env[control.start]);
     if (!process.env[control.approval] || start === null ||
-        !Number.isSafeInteger(paidAt) || paidAt < start) return false;
+        !Number.isSafeInteger(paidAt) || paidAt < start || paidAt > Date.now()) return false;
   }
   const proposal = await loadProposal();
   return proposal.companyId === settings.companyId && proposal.revision === settings.revision &&

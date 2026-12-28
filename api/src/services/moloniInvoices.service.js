@@ -1,4 +1,5 @@
 import { fingerprint, operationPlan } from "./moloniOperationDocuments.service.js";
+import { checkAdvance, dueSettlements, saveAdvances, settlementPlan } from "./moloniRentalAdvances.service.js";
 import { query } from "../config/database.js";
 import { receiptTotal } from "../models/moloniDecisions.model.js";
 import {
@@ -58,10 +59,14 @@ export async function queuePaidOrder(connection, orderId) {
   );
 }
 
-const buildPlan = (c, job) => job.source_kind ? operationPlan(c,job) : receiptPlan(c,job);
+function buildPlan(c, job) {
+  if (job.settlement) return settlementPlan(c,job);
+  return job.source_kind ? operationPlan(c,job) : receiptPlan(c,job);
+}
 
-// Only these two internal tables share the claim/recover/finalize protocol.
+// Only these internal tables share the claim/recover/finalize protocol.
 function target(job) {
+  if (job.settlement) return {table:"moloni_rental_advances",key:"id",id:job.id};
   return job.source_kind
     ? { table:"moloni_operation_documents", key:"id", id:job.id }
     : { table:"moloni_order_invoices", key:"order_id", id:job.order_id };
@@ -91,17 +96,21 @@ async function processOne(c, job, signal) {
   if (job.request_hash && job.request_hash !== hash)
     throw new InvoiceProblem("orderChanged");
   await checkReceiptAccount(job, plan, signal);
+  if (job.settlement) await checkAdvance(job, plan, signal);
   let doc = await findReceipt(job, signal);
   if (job.phase === "pending") {
     if (doc) throw new InvoiceProblem("referenceConflict");
     await readyToSend(c, job, hash);
     // Persist BEFORE sending: after a crash, only look up this reference. A missing
     // response cannot prove that the remote system did not create the document.
+    const noManualAdvance = plan.advances ? ` AND NOT EXISTS (
+      SELECT 1 FROM moloni_rental_entries e JOIN order_items i ON i.id=e.order_item_id
+      WHERE e.company_id=? AND i.order_id=? AND e.kind='advance')` : "";
     const [claimed] = await c.execute(
-      `UPDATE ${table} SET phase='creating',request_hash=? WHERE ${key}=? AND phase='pending'`,
-      [hash, id],
+      `UPDATE ${table} SET phase='creating',request_hash=? WHERE ${key}=? AND phase='pending'${noManualAdvance}`,
+      plan.advances ? [hash,id,job.company_id,job.order_id] : [hash, id],
     );
-    if (claimed.affectedRows !== 1) return;
+    if (claimed.affectedRows !== 1) throw new InvoiceProblem("orderChanged");
     doc = await sendReceipt(job, plan, signal);
   }
   if (!doc) throw new InvoiceProblem("uncertain");
@@ -124,12 +133,23 @@ async function processOne(c, job, signal) {
   }
   const issued = doc.status === 1;
   const number = issued ? (job.document_type ?? "FR") + " " + doc.documentSetName + "/" + doc.number : null;
-  await c.execute(
-    `UPDATE ${table} SET phase=?, document_id=?, document_number=?,
-     last_error=NULL,next_attempt_at=NULL WHERE ${key}=?`,
-    [issued ? "issued" : "draft", doc.documentId, number, id],
-  );
-  if (job.source_kind) return;
+  const recordAdvances = issued && plan.advances?.length;
+  if (recordAdvances) await c.beginTransaction();
+  try {
+    await c.execute(
+      `UPDATE ${table} SET phase=?, document_id=?, document_number=?,
+       last_error=NULL,next_attempt_at=NULL WHERE ${key}=?`,
+      [issued ? "issued" : "draft", doc.documentId, number, id],
+    );
+    if (recordAdvances) {
+      await saveAdvances(c,job,plan,doc,number);
+      await c.commit();
+    }
+  } catch (error) {
+    if (recordAdvances) await c.rollback();
+    throw error;
+  }
+  if (job.source_kind || job.settlement) return;
   await recordActivity(
     {
       companyId: job.company_id,
@@ -167,7 +187,7 @@ async function attempt(c, job) {
             : "unavailable";
     const retry = transient.has(reason) && job.attempts < 6;
     const {table,key,id} = target(job);
-    if (!job.source_kind) await recordActivity(
+    if (!job.source_kind && !job.settlement) await recordActivity(
       {
         companyId: job.company_id,
         kind: "FR",
@@ -201,6 +221,10 @@ export async function processDueInvoices() {
     const current = await invoicePolicy(companyId, c);
     if (current.mode !== mode) return;
     const cutoff = mode === "issue" ? current.policy.startsAt : 0;
+    if (mode === "issue" && process.env.MOLONI_RENTAL_APPROVAL) {
+      for (const settlement of await dueSettlements(c,companyId,current.revision,cutoff))
+        await attempt(c,settlement);
+    }
     if (mode === "issue" && (process.env.MOLONI_DEPOSIT_APPROVAL || process.env.MOLONI_GIFT_CARD_APPROVAL)) {
       const [events] = await c.execute(
         `SELECT * FROM moloni_operation_documents WHERE company_id=? AND fiscal_revision=?

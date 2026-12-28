@@ -21,6 +21,7 @@ function requireValue(condition, reason) {
 const positiveId = (n) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
 const cents = (v) => (typeof v === "number" ? Math.round(v * 100) : NaN);
 const text = (v) => (v ?? "").trim();
+const lisbonDay = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Lisbon" });
 
 // The approved mapping is limited to this company's Portuguese catalogue.
 export function portugueseSaleRule(catalog, draft, kind) {
@@ -184,6 +185,7 @@ export async function receiptPlan(connection, job) {
   let proposal;
   const loadProposal = () => proposal ??= readOperationRules(companyId, connection);
   const evidence = [];
+  const advances = [];
   let guarantee = 0;
   if (job.mode !== "draft") {
     const required = [];
@@ -232,9 +234,22 @@ export async function receiptPlan(connection, job) {
           fee + cents(deposit) === cents(i.total),
         "lineAmount",
       );
-      requireValue(!i.hasAdvance && rentalTiming({
+      const timing = rentalTiming({
         status: i.rental_status, collectedAt: i.collectedAt, returnedAt: i.returnedAt, paidAt: order.paidAt,
-      }) === "direct", "operationsReview");
+      });
+      requireValue(!i.hasAdvance && timing !== "review", "operationsReview");
+      if (timing === "prepaid") {
+        // Checkout collects the entire rent, never a partial instalment. Do not
+        // create a late advance or one that cannot be settled on the FT series.
+        requireValue(job.mode === "issue" && positiveId(i.id) &&
+          lisbonDay.format(order.paidAt) === lisbonDay.format(Date.now()) &&
+          (!i.collectedAt || i.collectedAt <= Date.now()) &&
+          (!i.returnedAt || i.returnedAt <= Date.now()) &&
+          catalog.series.FT?.some(s => s.active && s.id === Number(draft["series.FT"])),
+          "operationsReview");
+        advances.push({ itemId:i.id, ordering:items.length + 1, amount:fee,
+          proposalId:(await loadProposal()).version, paidAt:order.paidAt });
+      }
       if (deposit) {
         requireValue(job.mode === "issue" && cents(deposit) > 0, "operationsReview");
         const proof = await confirmedRecord(connection, settings, await loadProposal(),
@@ -250,7 +265,8 @@ export async function receiptPlan(connection, job) {
       rentalService = { productId, taxId: settings.rentalVatId };
       service(
         "rental",
-        `Aluguer ${i.startDate} / ${i.endDate} · ${name}`,
+        (timing === "prepaid" ? `Adiantamento de aluguer #${i.id} · ` : "Aluguer ") +
+          `${i.startDate} / ${i.endDate} · ${name}`,
         units,
         i.price,
         fee / 100,
@@ -335,6 +351,7 @@ export async function receiptPlan(connection, job) {
     billing: billing ?? null,
     total,
     ...(evidence.length && { evidence }),
+    ...(advances.length && { advances, finalSeriesId:Number(draft["series.FT"]) }),
     userId: order.user_id,
     variants: items.map((i) => i.variantId ?? null),
     ...(shippingService && { shippingService }),
@@ -434,6 +451,7 @@ export async function checkReceiptAccount(job, plan, signal) {
   const id = job.company_id;
   const { documentSetId, customerId } = plan.data;
   await checkDocumentSeries(id, documentSetId, documentApi(job).name, signal);
+  if (plan.advances) await checkDocumentSeries(id, plan.finalSeriesId, "invoice", signal);
   const { data: c } = await request(
     id,
     "customer",
@@ -514,6 +532,8 @@ export async function findReceipt(job, signal) {
 
 export async function sendReceipt(job, plan, signal) {
   const create = !job.document_id;
+  if (plan.advances)
+    requireValue(plan.advances.every(a => lisbonDay.format(a.paidAt) === lisbonDay.format(Date.now())), "operationsReview");
   if (!create || job.mode === "issue")
     requireValue(
       job.mode === "issue" && issueApproved(job.company_id, job.fiscal_revision),
@@ -574,7 +594,7 @@ export function verifyReceipt(job, plan, doc) {
     requireValue(data.expirationDate && doc.expirationDate === data.expirationDate &&
       !data.payments && !doc.payments?.length, "documentMismatch");
   requireValue(
-    cents(doc.totalValue) === plan.total &&
+    cents(doc.totalValue) === plan.total && (plan.total !== 0 || doc.totalValue === 0) &&
       doc.products?.length === data.products.length &&
       (job.document_type === "FT" || doc.payments?.length === data.payments.length),
     "totalMismatch",
@@ -586,7 +606,7 @@ export function verifyReceipt(job, plan, doc) {
         line.productId === item.productId &&
         line.name === item.name &&
         line.qty === item.qty &&
-        Math.abs(line.price - item.price) < 0.000001 &&
+        Number.isFinite(line.price) && Math.abs(line.price - item.price) < 0.000001 &&
         line.discount === 0 &&
         !line.movedStock &&
         text(line.exemptionReason) === text(item.exemptionReason) &&

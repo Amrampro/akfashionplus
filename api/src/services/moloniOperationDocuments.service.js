@@ -155,6 +155,15 @@ export async function decideDocument(companyId, actor, input) {
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,IF(?='pending',NOW(),NULL))`,
         [companyId,kind,id,plan.treatment,plan.type,plan.reference,plan.revision,plan.version,plan.reviewId ?? null,
           plan.total,plan.eventAt,hash,evidence.trim(),actor,phase,phase]);
+      if (kind === "guarantee") {
+        // Resume only an unclaimed receipt waiting for evidence. Never retry
+        // a remote creation or change the original payment cutoff.
+        await c.execute(
+          `UPDATE moloni_order_invoices SET next_attempt_at=NOW(),last_error=NULL
+           WHERE company_id=? AND order_id=? AND fiscal_revision=? AND mode='issue'
+             AND phase='pending' AND last_error='operationsReview' AND document_id IS NULL`,
+          [companyId,plan.orderId,plan.revision]);
+      }
       return {...preview,phase};
     });
   } catch (e) {

@@ -437,7 +437,9 @@ async function reportControls(settings, proposal, catalog) {
   for (const control of controls) {
     const details = control.issues.map((code) => labels[code]);
     if (control.missing.length) details.push("regles a completer : " + control.missing.join(", "));
-    console.log("[AKF-OPS]", labels[control.kind], control.enabled ? "ON" : "OFF", details.join(" ; "));
+    if (control.startDate) details.unshift(control.startDate + " 00:00 Europe/Lisbon");
+    console.log("[AKF-OPS]", labels[control.kind], control.scheduled ? "PROGRAMME" :
+      control.enabled ? "ON" : "OFF", details.join(" ; "));
   }
   for (const [kind, key, reference] of [
     ["shipping", "MOLONI_SHIPPING_PRODUCT_ID", "AK-S-PORTES-PT"],
@@ -493,9 +495,9 @@ async function checkTaxCodes() {
   if (!check(companyId && keyStatus === "configured" && process.env.DB_NAME && process.env.DB_USER,
     "Configuration du controle fiscal")) return;
   const [[marker]] = await db.execute(
-    "SELECT COUNT(*) AS n FROM schema_migrations WHERE version IN ('commercial_020','commercial_021','commercial_022','commercial_023')",
+    "SELECT COUNT(*) AS n FROM schema_migrations WHERE version IN ('commercial_020','commercial_021','commercial_022','commercial_023','commercial_024')",
   );
-  if (!check(Number(marker?.n) === 4, "Migrations commercial_020 a commercial_023")) return;
+  if (!check(Number(marker?.n) === 5, "Migrations commercial_020 a commercial_024")) return;
   await db.execute(`SELECT o.is_gift, i.is_gift, g.status, g.value_aoa, g.processed_at
     FROM order_gifts g JOIN order_items i ON i.id=g.order_item_id JOIN orders o ON o.id=i.order_id LIMIT 0`);
   await db.execute("SELECT branch_id,total_operations,total_aoa FROM v_pending_order_gifts LIMIT 0");
@@ -506,6 +508,8 @@ async function checkTaxCodes() {
   console.log("[AKF-DB] commercial_022 : registre des cautions et rapprochement Stripe OK");
   await db.execute("SELECT source_kind,source_id,phase,event_ms,request_hash,document_type FROM moloni_operation_documents LIMIT 0");
   console.log("[AKF-DB] commercial_023 : decisions et file des documents accessibles");
+  await db.execute("SELECT advance_id,order_item_id,phase,document_id,advance_hash FROM moloni_rental_advances LIMIT 0");
+  console.log("[AKF-DB] commercial_024 : registre des acomptes et factures de solde accessible");
   await db.execute("SELECT rental_picked_up_at,rental_returned_at,rental_price_per_day_eur,rental_deposit_eur FROM order_items LIMIT 0");
   await db.execute("SELECT subject,treatment FROM moloni_tax_reviews LIMIT 0");
   const saved = await readOperationRules(companyId);
@@ -518,8 +522,9 @@ async function checkTaxCodes() {
     "[AKF-DB] Registre KAVULA et revisions en lecture seule")) return;
   if (!check(deposits.items.every((o) => o.rows.some((r) =>
     r.kind === "rental" && r.deposit > 0)), "Lecture du registre des cautions")) return;
-  console.log("[AKF-DB] Registre des cautions accessible | quatre traitements desactives :",
-    saved.controls.length === 4 && saved.controls.every((op) => !op.enabled));
+  console.log("[AKF-DB] Registre des cautions accessible | programmes :",
+    saved.controls.filter(op => op.scheduled).length, "| actifs :",
+    saved.controls.filter(op => op.enabled && !op.scheduled).length);
   console.log("[AKF-DB] Lecture des regles OK | emission existante :", before.policy.status);
   const remote = await readMoloniFiscalData();
   if (!remote.data || remote.data.companyId !== companyId) {

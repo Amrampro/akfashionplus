@@ -29,6 +29,7 @@ import {
   proposeTreatment,
 } from "../src/models/moloniOperations.model.js";
 import { reconcile } from "../src/services/moloniFiscal.service.js";
+import { dueSettlements, saveAdvances } from "../src/services/moloniRentalAdvances.service.js";
 
 const sale = { id: 1, type: "purchase", condition: "new", total: 12300 };
 const pt = {
@@ -493,6 +494,9 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
   const docs = await readFile(new URL("../migrations/commercial_023.sql", import.meta.url), "utf8");
   await pool.query(docs);
   await pool.query(docs);
+  const advances = await readFile(new URL("../migrations/commercial_024.sql", import.meta.url), "utf8");
+  await pool.query(advances);
+  await pool.query(advances);
   await t.test(
     "draft is scoped to the current revision, does not overwrite approvals, flags absent codes",
     async () => {
@@ -719,4 +723,29 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
       assert.equal(await offer({subject:"voucher",target:1,version:pending.review.id,treatment:"VFM"}),false);
     },
   );
+  await t.test("one advance per item survives migration replay; only returned items become due", async () => {
+    await pool.query(`
+      INSERT INTO orders SELECT 5,'PT5',status,payment_status,fulfillment_type,branch_id,shipping_country_code,
+        shipping_postal_code,paid_at,shipping_total_eur,discount_total_eur,refunded_total_eur,
+        paid_total_eur,total_eur,is_gift,user_id FROM orders WHERE id=1;
+      INSERT INTO order_items SELECT 5,5,product_id,product_name,item_type,condition_type,is_gift,line_total_eur,
+        rental_deposit_eur,'reserved',rental_days,rental_start_date,rental_end_date,rental_price_per_day_eur,
+        quantity,NULL,NULL FROM order_items WHERE id=1;`);
+    const save = () => saveAdvances(pool,{company_id:1,fiscal_revision:2},
+      {advances:[{itemId:5,amount:12300,ordering:1,proposalId:5,paidAt:1000}],
+        rentalService:{taxId:1,productId:40}},
+      {documentId:42,status:1,products:[{ordering:1}]}, "FR TEST/1");
+    await save();
+    await pool.query(advances);
+    await assert.rejects(save(), {code:"ER_DUP_ENTRY"});
+    assert.equal((await dueSettlements(pool,1,2,1)).length,0);
+    const item = (await listOperations(1,1,"PT5")).items[0].rows[0];
+    assert.equal(item.settlement.reference,"FR TEST/1");
+    assert.equal(item.account.final,0);
+    assert.equal(item.account.entries.length,0);
+    await pool.query("UPDATE order_items SET rental_status='returned',rental_returned_at=NOW() WHERE id=5");
+    assert.equal((await dueSettlements(pool,1,2,1)).length,1);
+    assert.equal((await dueSettlements(pool,1,2,1001)).length,0);
+    assert.equal((await dueSettlements(pool,1,3,1)).length,0);
+  });
 });

@@ -229,6 +229,12 @@ export function listOperations(companyId, page, search, depositsOnly = false) {
         ])
       : [[]];
     const guarantees = await decisions(c,companyId,"guarantee",rentals);
+    const [automatic] = rentals.length ? await c.query(
+      `SELECT order_item_id AS itemId,amount_cents AS amount,advance_number AS reference,
+        document_number AS number,phase,last_error AS error FROM moloni_rental_advances
+        WHERE company_id=? AND order_item_id IN (?)`,[companyId,rentals]) : [[]];
+    const settled = new Map(automatic.map(a => [a.itemId,a]));
+    const evidence = entries.concat(automatic.map(a => ({...a, kind:"advance", automatic:true})));
     const supplements = await decisions(c,companyId,"supplement",entries.filter(e => e.kind === "supplement").map(e => e.id));
     for (const e of entries) if (supplements.has(e.id)) e.document = supplements.get(e.id);
     const draft = await readOperationRules(companyId, c);
@@ -240,10 +246,17 @@ export function listOperations(companyId, page, search, depositsOnly = false) {
         const order = prepareOperation(
           o,
           items.filter((i) => i.orderId === o.id),
-          entries,
+          evidence,
           rates,
         );
-        for (const row of order.rows) if (guarantees.has(row.id)) row.guarantee = guarantees.get(row.id);
+        for (const row of order.rows) {
+          if (guarantees.has(row.id)) row.guarantee = guarantees.get(row.id);
+          if (row.account && settled.has(row.id)) {
+            row.settlement = settled.get(row.id);
+            // Manual entry versioning counts only the operator's own records.
+            row.account.entries = row.account.entries.filter(e => !e.automatic);
+          }
+        }
         return order;
       }),
     };
@@ -300,6 +313,12 @@ export async function registerEntry(companyId, actor, data) {
           rentalTiming(item) !== "prepaid")
       )
         return false;
+      if (data.kind === "advance") {
+        const [[invoice]] = await c.execute(
+          "SELECT phase FROM moloni_order_invoices WHERE company_id=? AND order_id=? FOR UPDATE",
+          [companyId,item.orderId]);
+        if (invoice && invoice.phase !== "pending") return false;
+      }
       if (data.kind !== "advance") {
         // The parent order lock serializes splits across different rental items.
         const stripe = (await depositRefunds(c, [item.orderId], true)).get(item.orderId);

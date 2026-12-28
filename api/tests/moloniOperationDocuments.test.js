@@ -49,7 +49,7 @@ function fixture(t) {
   const use = {id:72,cardId:70,orderId:40,reference:"AK-40",method:"gift_card",status:"succeeded",
     purpose:"order",orderPaidAt:paidAt,paymentStatus:"paid",cards:4000,stripe:8300,amount:4000,
     orderPaid:12300,orderTotal:12300};
-  const data = {network,order,rental,item,proposal,review,card,purchase,lines:[sale],entries:[],docs:[],
+  const data = {network,order,rental,item,proposal,review,card,purchase,lines:[sale],entries:[],docs:[],advances:[],
     payments:[purchase,use],movements:[
       {cardId:70,type:"created",paymentId:71,before:0,after:100000,amount:100000},
       {cardId:70,type:"payment_completed",paymentId:72,orderId:40,amount:4000,before:100000,after:96000,
@@ -61,6 +61,32 @@ function fixture(t) {
     if (sql.includes("FROM moloni_connections")) return [{enabled:1,selection:"scheduled",starts_at_ms:start,fiscal_revision:3}];
     if (sql.includes("FROM moloni_fiscal_settings")) return [settings];
     if (sql.includes("FROM moloni_operation_drafts")) return [proposal];
+    if (sql.includes("INSERT INTO moloni_activity")) return {affectedRows:1};
+    if (sql.includes("SELECT j.* FROM moloni_order_invoices"))
+      return data.queue && !data.queue.last_error && data.queue.phase!=="issued" ? [{...data.queue}] : [];
+    if (sql.includes("SELECT reference FROM moloni_order_invoices"))
+      return data.queue?.phase==="issued" ? [data.queue] : [];
+    if (sql.includes("INSERT INTO moloni_rental_advances")) {
+      const keys=["company_id","order_item_id","fiscal_revision","proposal_id","paid_ms","amount_cents",
+        "tax_id","product_id","advance_id","advance_number","advance_hash","line_order","reference"];
+      data.advances.push({id:1,attempts:0,phase:"pending",...Object.fromEntries(keys.map((k,i)=>[k,params[i]]))});
+      return {affectedRows:1};
+    }
+    if (sql.includes("FROM moloni_rental_advances a JOIN"))
+      return data.advances.filter(a => item.returnedAt && a.phase!=="issued" && !a.last_error);
+    if (sql.includes("UPDATE moloni_order_invoices SET next_attempt_at")) {
+      data.wake=params;
+      if (data.queue?.last_error==="operationsReview") data.queue.last_error=null;
+      return {affectedRows:1};
+    }
+    if (/UPDATE moloni_(order_invoices|rental_advances)/.test(sql)) {
+      const row=sql.includes("rental_advances") ? data.advances[0] : data.queue;
+      if (sql.includes("phase='creating'")) { row.phase="creating"; row.request_hash=params[0]; }
+      else if (sql.includes("phase='finalizing'")) { row.phase="finalizing";row.document_id=params[0];row.last_error=null; }
+      else if (sql.includes("SET last_error")) row.last_error=params[0];
+      else [row.phase,row.document_id,row.document_number]=params;
+      return {affectedRows:1};
+    }
     if (/FROM (categories|delivery_countries|order_billing|moloni_order_invoices)/.test(sql)) return [];
     if (sql.includes("FROM orders o LEFT")) return [order];
     if (sql.includes("FROM order_items i LEFT")) return data.lines;
@@ -101,7 +127,8 @@ function fixture(t) {
     assert.fail(sql);
   }
   const run = async (sql,params) => [rows(sql,params)];
-  data.c = {query:run,execute:run,release(){}};
+  data.c = {query:run,execute:run,release(){},beginTransaction(){data.transaction=true;},
+    commit(){data.transaction=false;},rollback(){data.transaction=false;}};
   t.mock.method(db,"getConnection",async () => data.c);
   data.preview = (kind,id) => decideDocument(57,1,{kind,id,action:"preview"});
   data.confirm = async (kind,id,preview,extra={}) => decideDocument(57,1,{kind,id,
@@ -122,12 +149,120 @@ test("guarantee needs evidence, is never a taxable line, and is deducted from th
   assert.equal(await f.confirm("guarantee",2,before,{confirmed:false}),null);
   assert.equal(await f.confirm("guarantee",2,before,{evidence:" "}),null);
   assert.equal((await f.confirm("guarantee",2,before)).phase,"recorded");
+  assert.deepEqual(f.wake,[57,40,3]);
   assert.equal(await f.confirm("guarantee",2,before),null);
   const plan=await receiptPlan(f.c,job);
   assert.deepEqual([plan.total,plan.data.products.length,plan.data.payments[0].value],[10000,1,100]);
   f.paid=[{method:"gift_card",amount:123}];
   await assert.rejects(receiptPlan(f.c,job),/operationsReview/);
   assert.equal(f.network.mock.callCount(),0);
+});
+
+function prepaid(t) {
+  const f=fixture(t);
+  Object.assign(f.rental,{rental_status:"reserved",collectedAt:null,returnedAt:null,product_name:"Fato"});
+  Object.assign(f.item,{status:"reserved",collectedAt:null,returnedAt:null});
+  f.lines=[f.rental];
+  f.paid=[{method:"stripe",amount:123}];
+  f.queue={...job,phase:"pending",attempts:0};
+  return f;
+}
+
+test("advance requires same-day full payment, explicit approval, evidence and no earlier advance",async t=>{
+  const f=prepaid(t);
+  await assert.rejects(receiptPlan(f.c,job),/operationsReview/);
+  assert.ok(await f.confirm("guarantee",2));
+  const plan=await receiptPlan(f.c,job);
+  assert.deepEqual(plan.advances,[{itemId:2,ordering:1,amount:10000,proposalId:5,paidAt}]);
+  assert.equal(plan.data.payments[0].value,100);
+  assert.equal(plan.data.products[0].taxes[0].value,23);
+  f.rental.hasAdvance=1;
+  await assert.rejects(receiptPlan(f.c,job),/operationsReview/);
+  f.rental.hasAdvance=0;
+  f.order.paid_total_eur=100;
+  await assert.rejects(receiptPlan(f.c,job),/payment/);
+  f.order.paid_total_eur=123;
+  t.mock.timers.tick(86400000);
+  await assert.rejects(receiptPlan(f.c,job),/operationsReview/);
+  assert.equal(f.network.mock.callCount(),0);
+});
+
+test("prepaid rental: one FR excluding the guarantee, then one FT deducting the full advance after return",async t=>{
+  const f=prepaid(t);
+  const writes=[];
+  let fr,ft;
+  f.network.mock.mockImplementation(async (_,init)=>{
+    const {query,variables:v}=JSON.parse(init.body);
+    const result=(op,data,extra={})=>({ok:true,json:async()=>({data:{[op]:{data,...extra}}})});
+    if (query.includes("userCompanies")) return result("me",{userCompanies:[{companyId:57}]});
+    if (query.includes("company(")) return result("company",{companyId:57,name:"Fixture"});
+    if (query.includes("documentSet(")) return result("documentSet",{companyId:57,documentSetId:v.documentSetId,visible:1,
+      documentTypes:[{documentType:{apiCode:v.documentSetId===7?"invoiceReceipt":"invoice"},at:{state:"active"}}]});
+    if (query.includes("customer(")) return result("customer",{customerId:9,isDefault:true,visible:1,vat:null,country:{iso3166_1:"PT"}});
+    if (query.includes("product(")) return result("product",{productId:11,reference:"AK-S-ALUGUER-PT",type:2,visible:1,hasStock:false,
+      taxes:[{tax:{taxId:1,value:23}}]});
+    if (query.includes("invoiceReceipts(")) return result("invoiceReceipts",[],{options:{pagination:{count:0}}});
+    if (query.includes("invoiceReceipt(")) return result("invoiceReceipt",fr);
+    if (query.includes("invoiceReceiptCreate(")) {
+      writes.push("create FR");
+      fr={...v.data,companyId:57,documentId:41,totalValue:100};
+      return result("invoiceReceiptCreate",fr);
+    }
+    if (query.includes("invoiceReceiptUpdate(")) {
+      writes.push("close FR");
+      Object.assign(fr,{status:1,number:8,documentSetName:"TEST"});
+      return result("invoiceReceiptUpdate",fr);
+    }
+    if (query.includes("invoices(")) return result("invoices",ft?[ft]:[],{options:{pagination:{count:ft?1:0}}});
+    if (query.includes("invoice(")) return result("invoice",ft);
+    if (query.includes("invoiceCreate(")) {
+      writes.push("create FT");
+      ft={...v.data,companyId:57,documentId:51,totalValue:0};
+      throw new Error("response lost");
+    }
+    if (query.includes("invoiceUpdate(")) {
+      writes.push("close FT");
+      return result("invoiceUpdate",{...ft,status:1,number:9,documentSetName:"TEST"});
+    }
+    assert.fail(query);
+  });
+  await processDueInvoices();
+  assert.equal(f.queue.last_error,"operationsReview");
+  assert.ok(await f.confirm("guarantee",2));
+  await processDueInvoices();
+  assert.equal(f.queue.phase,"issued",f.queue.last_error);
+  assert.equal(f.transaction,false);
+  assert.match(fr.products[0].name,/Adiantamento de aluguer #2/);
+  assert.equal(fr.payments[0].value,100);
+  assert.equal(f.advances.length,1);
+  const a=f.advances[0];
+  assert.equal(a.advance_number,"FR TEST/8");
+  await processDueInvoices();
+  assert.deepEqual(writes,["create FR","close FR"]);
+  Object.assign(f.item,{status:"returned",collectedAt:paidAt+1000,returnedAt:paidAt+4000});
+  fr.nullified=true;
+  await processDueInvoices();
+  assert.equal(a.last_error,"documentMismatch");
+  fr.nullified=false;
+  a.last_error=null;
+  await processDueInvoices();
+  assert.equal(a.phase,"creating",a.last_error);
+  assert.equal(ft.products[0].price,0);
+  assert.match(ft.products[0].name,/81,30 EUR - adiantamento FR TEST\/8 81,30 EUR/);
+  assert.equal(ft.payments,undefined);
+  a.last_error=null;
+  await processDueInvoices();
+  assert.equal(a.phase,"finalizing",a.last_error);
+  ft.totalValue=100;
+  await processDueInvoices();
+  assert.equal(a.last_error,"totalMismatch");
+  assert.deepEqual(writes,["create FR","close FR","create FT"]);
+  ft.totalValue=0;
+  a.last_error=null;
+  await processDueInvoices();
+  await processDueInvoices();
+  assert.equal(a.document_number,"FT TEST/9");
+  assert.deepEqual(writes,["create FR","close FR","create FT","close FT"]);
 });
 
 test("VFM 1000 EUR, redemption of 40 + Stripe 83: full 123 sale taxed once, evidence cannot drift", async t => {

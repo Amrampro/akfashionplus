@@ -39,6 +39,30 @@ test("the ordinary schedule never authorises any of the four operations", async 
   assert.equal(await operationsAllowed(["rental", "deposit"], settings, load), false);
 });
 
+test("all four approvals switch at Lisbon midnight; a mixed order needs every approval", async t => {
+  const previous = process.env;
+  process.env = {...previous,...env};
+  t.after(() => {process.env=previous;});
+  const start = Date.parse("2027-01-01T00:00:00Z");
+  t.mock.timers.enable({apis:["Date"],now:start-1});
+  for (const key of Object.values(approvals)) {
+    process.env[key] = "57:3:5";
+    process.env[key.replace("_APPROVAL","_START_DATE")] = "2027-01-01";
+  }
+  const read = async () => ({...proposal, controls:operationControls(settings,proposal)});
+  const allowed = (kind,time) => operationsAllowed([kind],settings,read,time);
+  assert.ok((await read()).controls.every(c => c.scheduled && c.startDate==="2027-01-01"));
+  for (const kind of Object.keys(approvals)) assert.equal(await allowed(kind,start),false);
+  t.mock.timers.tick(1);
+  assert.ok((await read()).controls.every(c => c.enabled && !c.scheduled));
+  for (const kind of Object.keys(approvals)) {
+    assert.equal(await allowed(kind,start-1),false);
+    assert.equal(await allowed(kind,start),true);
+  }
+  delete process.env.MOLONI_DEPOSIT_APPROVAL;
+  assert.equal(await operationsAllowed(["deposit","rental"],settings,read,start),false);
+});
+
 test("approvals are isolated and bound to the exact company, revision and proposal", () => {
   for (const [kind, key] of Object.entries(approvals)) {
     const states = operationControls(settings, proposal, { ...env, [key]: "57:3:5" });

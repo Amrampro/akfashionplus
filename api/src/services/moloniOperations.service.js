@@ -177,9 +177,9 @@ const lisbonDay = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Lisbon" }
 export function rentalTiming({ status, collectedAt, returnedAt, paidAt }) {
   const timestamp = (t) => Number.isSafeInteger(t) && t > 0 && t <= 8640000000000000;
   if (!timestamp(paidAt)) return "review";
-  if (status === "reserved" && !collectedAt && !returnedAt) return "prepaid";
+  if (["reserved", "ready_for_pickup"].includes(status) && !collectedAt && !returnedAt) return "prepaid";
   if (!timestamp(collectedAt)) return "review";
-  if (["active", "overdue"].includes(status) && !returnedAt) return "prepaid";
+  if (["active", "return_due", "overdue"].includes(status) && !returnedAt) return "prepaid";
   if (status !== "returned" || !timestamp(returnedAt) || returnedAt < collectedAt)
     return "review";
   if (paidAt < returnedAt) return "prepaid";
@@ -237,7 +237,7 @@ export function depositLedger(item, account, stripe) {
     Number.isSafeInteger(item.collectedAt) && item.collectedAt > 0 &&
     Number.isSafeInteger(item.returnedAt) && item.returnedAt >= item.collectedAt;
   if (!ended && !(cancelled && !item.collectedAt && !item.returnedAt)) {
-    if (!cancelled && ["reserved", "active", "overdue"].includes(item.status) &&
+    if (!cancelled && ["reserved", "ready_for_pickup", "active", "return_due", "overdue"].includes(item.status) &&
         rentalTiming(item) === "prepaid" && !item.refunded && account.open === item.deposit)
       return { ...blocked, state: "depositWaiting" };
     return blocked;

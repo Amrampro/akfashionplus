@@ -4,6 +4,7 @@ import {
   ArrowRight,
   RefreshCw,
   LockKeyhole,
+  Clock,
   CheckCircle2,
   Save,
   Search,
@@ -44,6 +45,8 @@ export type Draft = {
   controls: {
     kind: "shipping" | "rental" | "deposit" | "giftCard";
     enabled: boolean;
+    scheduled: boolean;
+    startDate: string | null;
     issues: string[];
     missing: string[];
     services?: { key: string; type: "FT" | "FR"; reference: string; productId: number | null }[];
@@ -106,6 +109,7 @@ export type Review = {
 };
 type Item = Line & {
   guarantee?: Decision;
+  settlement?: Decision;
   gift: boolean;
   id: number;
   name: string;
@@ -504,13 +508,16 @@ function DraftRules({ companyId, setLocked }: Props) {
     <section className="admin-panel op-review">
       <h3>{label("control.title")}</h3>
       <dl className="op-controls">
-        {data.controls?.map(({ kind, enabled, issues, missing, services }) => (
+        {data.controls?.map(({ kind, enabled, scheduled, startDate, issues, missing, services }) => (
           <div key={kind}>
             <dt>{label("control." + kind)}</dt>
             <dd className="op-state">
-              {enabled ? <CheckCircle2 size={16} /> : <LockKeyhole size={16} />}
-              {label(enabled ? "control.on" : "control.off")}
+              {scheduled ? <Clock size={16} /> : enabled ? <CheckCircle2 size={16} /> : <LockKeyhole size={16} />}
+              {scheduled ? t["moloni.issuance.scheduled"] : label(enabled ? "control.on" : "control.off")}
             </dd>
+            {enabled && startDate && <dd>
+              <time dateTime={startDate}>{startDate.split("-").reverse().join("/")} · 00:00 ({t["moloni.issuance.lisbon"]})</time>
+            </dd>}
             <dd>
               {kind === "shipping" && !issues.includes("service") && !issues.includes("sharedService") && (
                 <strong>{label("control.shippingLinked")}{issues.length > 0 && " · "}</strong>
@@ -795,7 +802,7 @@ function Rental({
           )}
           {docs.finalReady && docs.returnedAt && account.finalVat != null ? (
             <p>
-              <b>{label("rentalFinal")} · {date(docs.returnedAt)}</b>
+              <b>{label(item.settlement ? "finalDocument" : "rentalFinal")} · {date(docs.returnedAt)}</b>
               {" · "}{label("rentNet")} {money(docs.finalNet)}
               {" · "}{label("vat")} {money(account.finalVat)}
               {" · "}{label("final")} : {money(account.final)}
@@ -805,6 +812,12 @@ function Rental({
           )}
         </div>
       ) : !depositsOnly && <p>{label("review")}</p>}
+      {!depositsOnly && item.settlement && (
+        <p className={item.settlement.error ? "ak-invoice-error" : "moloni-message"}>
+          {item.settlement.reference} · {money(item.settlement.amount)} · {label("finalDocument")} :{" "}
+          {item.settlement.number || (item.settlement.error ? label("check") : t["moloni.invoice." + item.settlement.phase])}
+        </p>
+      )}
       {item.deposit > 0 && ledger && (
         <div>
           <strong>{label(ledger.state)}</strong>
@@ -949,7 +962,7 @@ function VoucherRow({ card, companyId, draft, setLocked, refresh, editing }: Pro
   const { t, label, date, money } = useLabels();
   const ledger = card.ledger;
   const actions = { companyId, setLocked, refresh, id: card.id, editable: !editing,
-    enabled: !!draft?.controls.find(c => c.kind === "giftCard")?.enabled };
+    enabled: !!draft?.controls.some(c => c.kind === "giftCard" && c.enabled && !c.scheduled) };
   return (
     <article className="admin-panel op-voucher">
       <div className="moloni-meta">
@@ -1163,7 +1176,7 @@ export default function MoloniOperationsPanel({ companyId, setLocked, onlyCards 
                     )}
                     {item.account && (
                       <Rental
-                        enabled={!!catalog.data?.controls.find(c => c.kind === "deposit")?.enabled}
+                        enabled={!!catalog.data?.controls.some(c => c.kind === "deposit" && c.enabled && !c.scheduled)}
                         depositsOnly={depositsOnly}
                         companyId={companyId}
                         setLocked={lock}
