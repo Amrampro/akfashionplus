@@ -5,6 +5,7 @@ import { saleMarginEvidence } from "./openingLot.model.js";
 import { depositRefunds } from "./depositRefunds.model.js";
 import { taxReviews } from "./moloniReviews.model.js";
 import { voucherAccounts } from "./moloniVouchers.model.js";
+import { decisions } from "./moloniDecisions.model.js";
 import {
   depositLedger,
   mainland,
@@ -80,6 +81,10 @@ export async function proposeTreatment(companyId, actor, data) {
         [target],
       );
       if (!payment) return false;
+      const [[confirmed]] = await c.execute(
+        "SELECT id FROM moloni_operation_documents WHERE company_id=? AND source_kind='voucher' AND source_id=?",
+        [companyId, target]);
+      if (confirmed) return false;
       const account = (await voucherAccounts(c, companyId, [payment.cardId])).get(payment.cardId);
       if (!account?.canPropose || account.issueId !== target) return false;
     }
@@ -108,7 +113,6 @@ export async function proposeTreatment(companyId, actor, data) {
       revision,
     };
   }
-  if (subject === "voucher") return transaction(record);
   // Serialize with the worker's last eligibility check and the remote creation.
   return withInvoiceLock(companyId, async (c) => {
     await c.beginTransaction();
@@ -138,7 +142,7 @@ const country =
   `CASE ${fulfillment} WHEN 'pickup' THEN b.country_code WHEN 'delivery' THEN o.shipping_country_code END`;
 const billing =
   "EXISTS (SELECT 1 FROM order_billing ob WHERE ob.order_id=o.id AND TRIM(ob.vat)<>'')";
-const entriesSql = `SELECT order_item_id AS itemId,kind,amount_cents AS amount,reference,reason,
+const entriesSql = `SELECT id,order_item_id AS itemId,kind,amount_cents AS amount,reference,reason,
  recorded_by AS actor,(SELECT a.refund_id FROM moloni_deposit_refunds a WHERE a.entry_id=moloni_rental_entries.id) AS refundId,
  UNIX_TIMESTAMP(recorded_at)*1000 AS recordedAt FROM moloni_rental_entries WHERE company_id=?`;
 
@@ -224,31 +228,34 @@ export function listOperations(companyId, page, search, depositsOnly = false) {
           rentals,
         ])
       : [[]];
+    const guarantees = await decisions(c,companyId,"guarantee",rentals);
+    const supplements = await decisions(c,companyId,"supplement",entries.filter(e => e.kind === "supplement").map(e => e.id));
+    for (const e of entries) if (supplements.has(e.id)) e.document = supplements.get(e.id);
     const draft = await readOperationRules(companyId, c);
     const rates = draft.stale ? [] : draft.categoryRates;
     return {
       companyId,
       more: orders.length > 10,
-      items: orders.slice(0, 10).map((o) =>
-        prepareOperation(
+      items: orders.slice(0, 10).map((o) => {
+        const order = prepareOperation(
           o,
           items.filter((i) => i.orderId === o.id),
           entries,
           rates,
-        ),
-      ),
+        );
+        for (const row of order.rows) if (guarantees.has(row.id)) row.guarantee = guarantees.get(row.id);
+        return order;
+      }),
     };
   });
 }
 
 // Append-only records of events already documented outside the checkout.
 // Never initiate a transfer, alter the order total or infer a refund from a return.
-export async function registerEntry(companyId, actor, data) {
-  if (!validEntry(data)) return false;
-  try {
-    return await transaction(async (c) => {
+export async function rentalSource(c, companyId, itemId, lock = false) {
       const [[item]] = await c.execute(
-        `SELECT ROUND((i.line_total_eur-i.rental_deposit_eur)*100) AS gross,
+        `SELECT o.user_id AS userId, o.is_gift AS orderGift,
+          ROUND((i.line_total_eur-i.rental_deposit_eur)*100) AS gross,
           ROUND(i.rental_deposit_eur*100) AS deposit,i.rental_status AS status,
           UNIX_TIMESTAMP(i.rental_picked_up_at)*1000 AS collectedAt,
           UNIX_TIMESTAMP(i.rental_returned_at)*1000 AS returnedAt,
@@ -262,14 +269,24 @@ export async function registerEntry(companyId, actor, data) {
           o.payment_status AS paymentStatus,o.status AS orderStatus
          FROM order_items i JOIN orders o ON o.id=i.order_id LEFT JOIN branches b ON b.id=o.branch_id
          WHERE i.id=? AND i.item_type='rental' AND o.paid_at IS NOT NULL AND ${domestic}
-           AND o.payment_status IN ('paid','partially_refunded','refunded') FOR UPDATE`,
-        [data.itemId],
+           AND o.payment_status IN ('paid','partially_refunded','refunded') ${lock ? "FOR UPDATE" : ""}`,
+        [itemId],
       );
-      if (!item || !mainland(item)) return false;
+      if (!item || !mainland(item)) return null;
       const [entries] = await c.execute(
-        entriesSql + " AND order_item_id=? FOR UPDATE",
-        [companyId, data.itemId],
+        entriesSql + " AND order_item_id=?" + (lock ? " FOR UPDATE" : ""),
+        [companyId, itemId],
       );
+      return { item, entries };
+}
+
+export async function registerEntry(companyId, actor, data) {
+  if (!validEntry(data)) return false;
+  try {
+    return await transaction(async (c) => {
+      const source = await rentalSource(c, companyId, data.itemId, true);
+      if (!source) return false;
+      const { item, entries } = source;
       if (
         entries.length !== data.version ||
         !rentalAccount(item, [...entries, data], true)

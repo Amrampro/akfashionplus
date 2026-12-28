@@ -31,7 +31,7 @@ test("the ordinary schedule never authorises any of the four operations", async 
   assert.deepEqual(states.map((x) => x.kind), Object.keys(approvals));
   assert.ok(states.every((x) => !x.enabled && !x.missing.length));
   for (const state of states)
-    assert.deepEqual(state.issues, ["approval", ["shipping", "rental"].includes(state.kind) ? "startDate" : "workflow"]);
+    assert.deepEqual(state.issues, ["approval", "startDate"]);
   const load = () => assert.fail("unreleased operations must not load a proposal");
   assert.equal(await operationsAllowed([], settings, load), true);
   for (const kind of [...Object.keys(approvals), "gift", "unknown"])
@@ -44,7 +44,7 @@ test("approvals are isolated and bound to the exact company, revision and propos
     const states = operationControls(settings, proposal, { ...env, [key]: "57:3:5" });
     for (const state of states) {
       assert.equal(state.issues.includes("approval"), state.kind !== kind);
-      assert.ok(state.issues.includes(["shipping", "rental"].includes(state.kind) ? "startDate" : "workflow") && !state.enabled);
+      assert.ok(state.issues.includes("startDate") && !state.enabled);
     }
     for (const value of ["true", "57:3", "58:3:5", "57:2:5", "57:3:4"]) {
       const state = operationControls(settings, proposal, { ...env, [key]: value })

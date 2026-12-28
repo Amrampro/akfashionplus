@@ -472,9 +472,9 @@ async function checkTaxCodes() {
   if (!check(companyId && keyStatus === "configured" && process.env.DB_NAME && process.env.DB_USER,
     "Configuration du controle fiscal")) return;
   const [[marker]] = await db.execute(
-    "SELECT COUNT(*) AS n FROM schema_migrations WHERE version IN ('commercial_020','commercial_021','commercial_022')",
+    "SELECT COUNT(*) AS n FROM schema_migrations WHERE version IN ('commercial_020','commercial_021','commercial_022','commercial_023')",
   );
-  if (!check(Number(marker?.n) === 3, "Migrations commercial_020 a commercial_022")) return;
+  if (!check(Number(marker?.n) === 4, "Migrations commercial_020 a commercial_023")) return;
   await db.execute(`SELECT o.is_gift, i.is_gift, g.status, g.value_aoa, g.processed_at
     FROM order_gifts g JOIN order_items i ON i.id=g.order_item_id JOIN orders o ON o.id=i.order_id LIMIT 0`);
   await db.execute("SELECT branch_id,total_operations,total_aoa FROM v_pending_order_gifts LIMIT 0");
@@ -483,6 +483,8 @@ async function checkTaxCodes() {
   await db.execute(`SELECT e.recorded_by,r.amount_eur,r.failed_at FROM moloni_deposit_refunds a
     JOIN moloni_rental_entries e ON e.id=a.entry_id JOIN stripe_payment_refunds r ON r.id=a.refund_id LIMIT 0`);
   console.log("[AKF-DB] commercial_022 : registre des cautions et rapprochement Stripe OK");
+  await db.execute("SELECT source_kind,source_id,phase,event_ms,request_hash,document_type FROM moloni_operation_documents LIMIT 0");
+  console.log("[AKF-DB] commercial_023 : decisions et file des documents accessibles");
   await db.execute("SELECT rental_picked_up_at,rental_returned_at,rental_price_per_day_eur,rental_deposit_eur FROM order_items LIMIT 0");
   await db.execute("SELECT subject,treatment FROM moloni_tax_reviews LIMIT 0");
   const saved = await readOperationRules(companyId);
@@ -553,9 +555,9 @@ async function inspect() {
   if (!validCompany || !key) return;
   if (!check(env.DB_NAME && env.DB_USER, "Base de donnees explicite")) return;
   const [markers] = await db.execute(
-    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015','commercial_016','commercial_017','commercial_018','commercial_019','commercial_020','commercial_021','commercial_022')",
+    "SELECT version FROM schema_migrations WHERE version IN ('commercial_014','commercial_015','commercial_016','commercial_017','commercial_018','commercial_019','commercial_020','commercial_021','commercial_022','commercial_023')",
   );
-  if (!check(markers.length === 9, "Migrations commercial_014 a commercial_022")) return;
+  if (!check(markers.length === 10, "Migrations commercial_014 a commercial_023")) return;
   const { policy, issueApproved } = await invoicePolicy(companyId);
   if (mode === "issue")
     check(policy.serverReady, "Autorisation pour cette entreprise et cette version fiscale");

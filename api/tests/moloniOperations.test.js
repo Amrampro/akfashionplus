@@ -447,7 +447,7 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
       paid_at DATETIME,shipping_total_eur DECIMAL(12,2),discount_total_eur INT,refunded_total_eur INT,paid_total_eur INT,total_eur INT);
     INSERT INTO orders VALUES (1,'PT1','paid','paid','delivery',NULL,'PT','1000-001','2027-01-02',0,0,0,323,323),
       (2,'AO2','paid','paid','delivery',NULL,'AO',NULL,'2027-01-02',0,0,0,123,123);
-    ALTER TABLE orders ADD is_gift BOOLEAN DEFAULT FALSE;
+    ALTER TABLE orders ADD is_gift BOOLEAN DEFAULT FALSE, ADD user_id INT DEFAULT 1;
     CREATE TABLE branches(id INT,postal_code TEXT,country_code CHAR(2));
     CREATE TABLE order_gifts(order_item_id INT PRIMARY KEY,branch_id INT);
     INSERT INTO branches VALUES (11,NULL,'AO');
@@ -490,6 +490,9 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
   const deposits = await readFile(new URL("../migrations/commercial_022.sql", import.meta.url), "utf8");
   await pool.query(deposits);
   await pool.query(deposits);
+  const docs = await readFile(new URL("../migrations/commercial_023.sql", import.meta.url), "utf8");
+  await pool.query(docs);
+  await pool.query(docs);
   await t.test(
     "draft is scoped to the current revision, does not overwrite approvals, flags absent codes",
     async () => {
@@ -595,7 +598,7 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
   );
   await t.test("confirmed Stripe refund is shared once, only on the correct order; failure freezes the ledger", async () => {
     await pool.query(`
-      INSERT INTO orders VALUES (3,'PT3','paid','partially_refunded','delivery',NULL,'PT','1000-001','2027-01-02',0,0,250,646,646,0);
+      INSERT INTO orders VALUES (3,'PT3','paid','partially_refunded','delivery',NULL,'PT','1000-001','2027-01-02',0,0,250,646,646,0,1);
       INSERT INTO order_items SELECT 3,3,product_id,product_name,item_type,condition_type,is_gift,line_total_eur,
         rental_deposit_eur,rental_status,rental_days,rental_start_date,rental_end_date,rental_price_per_day_eur,
         quantity,rental_picked_up_at,rental_returned_at FROM order_items WHERE id=1;

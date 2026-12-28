@@ -12,19 +12,21 @@ const controls = {
     rules: ["shippingSale", "shippingUsed"],
   },
   rental: {
-    // Direct settlement only. Advances and guarantees never use the FR worker.
+    // Direct rent only. The guarantee itself is never an FR line.
     released: true,
     start: "MOLONI_RENTAL_START_DATE",
     approval: "MOLONI_RENTAL_APPROVAL",
     rules: ["rental", "advance"],
   },
   deposit: {
-    released: false,
+    released: true,
+    start: "MOLONI_DEPOSIT_START_DATE",
     approval: "MOLONI_DEPOSIT_APPROVAL",
     rules: ["deposit", "refund", "compensation", "supplement"],
   },
   giftCard: {
-    released: false,
+    released: true,
+    start: "MOLONI_GIFT_CARD_START_DATE",
     approval: "MOLONI_GIFT_CARD_APPROVAL",
     rules: ["VFM", "cardUse", "cardExpiry"],
   },
@@ -67,7 +69,9 @@ export function operationControls(settings, proposal, env = process.env) {
         issues.push("vat");
     }
     if (kind === "giftCard") {
-      if (!validId(card) || !catalog?.payments?.some((p) => p.id === Number(card)))
+      if (!validId(card) || !catalog?.payments?.some((p) => p.id === Number(card)) ||
+          !validId(draft["payments.stripe"]) ||
+          !catalog?.payments?.some((p) => p.id === Number(draft["payments.stripe"])))
         issues.push("payment");
       else if (card === draft["payments.stripe"]) issues.push("sharedPayment");
     }

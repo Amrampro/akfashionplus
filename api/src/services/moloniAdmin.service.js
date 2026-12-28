@@ -1,5 +1,6 @@
 import { db } from "../config/database.js";
 import { moloniRequest } from "./moloni.service.js";
+import { receiptTotal } from "../models/moloniDecisions.model.js";
 
 const types = { FR: "invoiceReceipt", FF: "supplierInvoice", NC: "creditNote" };
 export const documentType = (kind) =>
@@ -34,7 +35,7 @@ export async function recordActivity(
 
 const sources = {
   FR: `SELECT 'FR' kind, j.order_id id, o.order_number label, j.reference referenceCode,
-    j.document_id remoteId, j.document_number number, o.total_eur amount, j.created_at createdAt,
+    j.document_id remoteId, j.document_number number, ${receiptTotal} amount, j.created_at createdAt,
     j.phase phase, j.mode mode, j.last_error lastError, j.attempts attempts,
     UNIX_TIMESTAMP(j.next_attempt_at)*1000 retryAt, NULL seriesId, NULL partyId, NULL sourceId
     FROM moloni_order_invoices j JOIN orders o ON o.id=j.order_id WHERE j.company_id=?`,

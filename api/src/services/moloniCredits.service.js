@@ -20,6 +20,9 @@ function check(value, code = "special.conflict") {
   if (!value) throw Object.assign(new Error(code), { moloniResult: code });
 }
 
+// A Stripe return may only be the release of a guarantee, not a taxable sale reversal.
+const includesGuarantee = `EXISTS (SELECT 1 FROM order_items i WHERE i.order_id=o.id
+  AND i.item_type='rental' AND i.rental_deposit_eur>0)`;
 // These are financial events, not additional sales. Never expose a voucher code.
 const lists = {
   refunds: `SELECT r.id,o.order_number AS reference,r.amount_eur AS amount,
@@ -27,6 +30,7 @@ const lists = {
     CASE WHEN r.failed_at IS NOT NULL THEN 'failed'
       WHEN c.document_id IS NOT NULL THEN 'linked'
       WHEN j.phase IS NULL OR j.phase<>'issued' THEN 'noInvoice'
+      WHEN ${includesGuarantee} THEN 'unverified'
       WHEN c.refund_id IS NOT NULL THEN 'pending' ELSE 'confirmed' END AS state
     FROM stripe_payment_refunds r JOIN payments p ON p.id=r.payment_id
     JOIN orders o ON o.id=p.order_id
@@ -117,6 +121,7 @@ async function localRefund(c, companyId, id) {
       FROM stripe_payment_refunds r JOIN payments p ON p.id=r.payment_id
       JOIN orders o ON o.id=p.order_id JOIN moloni_order_invoices j ON j.order_id=o.id
       WHERE j.company_id=? AND j.phase='issued' AND r.id=? AND r.failed_at IS NULL
+      AND NOT ${includesGuarantee}
       AND p.method='stripe' AND p.purpose='order' AND p.status IN ('succeeded','refunded')
       AND o.payment_status IN ('refunded','partially_refunded')`,
     [companyId, id],

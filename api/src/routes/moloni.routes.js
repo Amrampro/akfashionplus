@@ -1,4 +1,5 @@
 import express from "express";
+import { decideDocument } from "../services/moloniOperationDocuments.service.js";
 import { rateLimit } from "express-rate-limit";
 import { query } from "../config/database.js";
 import { requireAuth } from "../middlewares/auth.middleware.js";
@@ -250,6 +251,14 @@ router.get("/operations", async (req, res) => {
 const limitOperations=rateLimit({
   windowMs:60000,limit:30,keyGenerator:req=>String(req.user.id),
   handler:(_req,res)=>fail(res,429,"moloni.limited"),
+});
+router.post("/operations/document", limitOperations, async (req, res) => {
+  const { companyId } = moloniConfig();
+  if (!companyId || req.body?.companyId !== companyId)
+    return fail(res, 409, "moloni.mismatch");
+  const result = await decideDocument(companyId, req.user.id, req.body);
+  if (!result) return fail(res,409,"moloni.ops.documentBlocked");
+  return ok(res,result);
 });
 router.post("/operations/reviews", limitOperations, async (req, res) => {
   const { companyId } = moloniConfig();

@@ -48,7 +48,11 @@ export type Draft = {
     missing: string[];
   }[];
 };
+type Decision = { reference: string; phase: string; number?: string; amount: number; error?: string };
+type Preview = { reference: string; total: number; eventAt: number; hash: string; type: "record" | "FT" | "FR"; treatment: string };
 type Entry = {
+  id: number;
+  document?: Decision;
   actor: number;
   kind: string;
   amount: number;
@@ -100,6 +104,7 @@ export type Review = {
   destination?: string;
 };
 type Item = Line & {
+  guarantee?: Decision;
   gift: boolean;
   id: number;
   name: string;
@@ -130,6 +135,8 @@ type Order = {
 };
 type List = { companyId: number; items: Order[]; more: boolean };
 type Voucher = {
+  purchase?: Decision;
+  expiry?: Decision;
   id: number;
   amount: number;
   reference: string;
@@ -608,6 +615,75 @@ function DraftRules({ companyId, setLocked }: Props) {
   );
 }
 
+function FiscalAction({ companyId, setLocked, refresh, kind, id, enabled, editable, decision }: Props & {
+  kind: "guarantee" | "supplement" | "voucher" | "expiry";
+  id: number;
+  enabled: boolean;
+  editable: boolean;
+  refresh: () => void;
+  decision?: Decision;
+}) {
+  const { t, label, date, money } = useLabels();
+  const [preview, setPreview] = useState<Preview>();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  function close() {
+    setLocked(false);
+    setPreview(undefined);
+    setFailed(false);
+  }
+  async function submit(form?: HTMLFormElement) {
+    if (busy || !enabled) return;
+    setBusy(true);
+    setFailed(false);
+    setLocked(true);
+    try {
+      const input = form && new FormData(form);
+      const result = await post<Preview>(base + "/document", {
+        companyId, kind, id, action: input ? "confirm" : "preview",
+        hash: preview?.hash, evidence: input?.get("evidence"), confirmed: input?.has("confirmed"),
+      });
+      if (input) {
+        close();
+        refresh();
+      } else setPreview(result);
+    } catch {
+      setFailed(true);
+      if (!preview) setLocked(false);
+    } finally { setBusy(false); }
+  }
+  const title = label("doc." + kind);
+  if (decision) return (
+    <p className={decision.error ? "ak-invoice-error" : "moloni-message"}>
+      {title} · {decision.number || decision.reference} · {money(decision.amount)} ·{" "}
+      {decision.error ? label("check") : decision.phase === "recorded"
+        ? label("doc.recorded") : t["moloni.invoice." + decision.phase]}
+    </p>
+  );
+  if (!enabled) return <p>{title} · {label("control.off")}</p>;
+  return <div className="op-rental">
+    {!preview ? (
+      <button type="button" disabled={busy || !editable} onClick={() => void submit()}>
+        {label("doc.preview")} · {title}
+      </button>
+    ) : (
+      <form onSubmit={e => { e.preventDefault(); void submit(e.currentTarget); }}>
+        <p><strong>{preview.reference} · {money(preview.total)}</strong> · {date(preview.eventAt)}</p>
+        <p>{preview.type === "record" ? label("doc.noVat") : preview.type + " · 23 %"} · {label("doc." + preview.treatment)}</p>
+        <div className="moloni-fields">
+          <label>{label("evidence")}<input name="evidence" required minLength={3} maxLength={160} disabled={busy} /></label>
+        </div>
+        <label><input type="checkbox" name="confirmed" required disabled={busy} /> {label("doc.confirm")}</label>
+        <div className="moloni-actions">
+          <button type="button" disabled={busy} onClick={close}>{t["moloni.issuance.cancel"]}</button>
+          <button type="submit" disabled={busy}>{label(preview.type === "record" ? "doc.record" : "doc.issue")}</button>
+        </div>
+      </form>
+    )}
+    {failed && <p role="alert" className="ak-invoice-error">{label("documentBlocked")}</p>}
+  </div>;
+}
+
 function Rental({
   item,
   account,
@@ -615,12 +691,14 @@ function Rental({
   setLocked,
   refresh,
   editable,
+  enabled,
   depositsOnly = false,
 }: Props & {
   item: Item;
   account: Account;
   refresh: () => void;
   editable: boolean;
+  enabled: boolean;
   depositsOnly?: boolean;
 }) {
   const { t, money, label, date } = useLabels();
@@ -737,11 +815,20 @@ function Rental({
           )}
         </div>
       )}
+      {depositsOnly && ledger && ledger.state !== "depositReview" && (
+        <FiscalAction kind="guarantee" id={item.id} decision={item.guarantee}
+          {...{companyId, setLocked, refresh, editable, enabled}} />
+      )}
       {account.entries.filter((e) => !depositsOnly || e.kind !== "advance").map((e) => (
-        <p key={e.reference}>
+        <div key={e.id}><p>
           {date(e.recordedAt)} · {label(e.kind)} · {money(e.amount)} ·{" "}
           {e.reference} · {e.reason} · {label("depositActor")} #{e.actor}
         </p>
+        {depositsOnly && e.kind === "supplement" && item.guarantee && (
+          <FiscalAction kind="supplement" id={e.id} decision={e.document}
+            {...{companyId, setLocked, refresh, editable, enabled}} />
+        )}
+        </div>
       ))}
       {options.length > 0 && !kind && (
         <button
@@ -852,6 +939,8 @@ function VoucherRow({ card, companyId, draft, setLocked, refresh, editing }: Pro
 }) {
   const { t, label, date, money } = useLabels();
   const ledger = card.ledger;
+  const actions = { companyId, setLocked, refresh, id: card.id, editable: !editing,
+    enabled: !!draft?.controls.find(c => c.kind === "giftCard")?.enabled };
   return (
     <article className="admin-panel op-voucher">
       <div className="moloni-meta">
@@ -890,7 +979,11 @@ function VoucherRow({ card, companyId, draft, setLocked, refresh, editing }: Pro
         )}
         <TaxReview companyId={companyId} setLocked={setLocked} refresh={refresh} subject="voucher"
           draft={draft} target={card.id} previous={card.review} disabled={editing}
-          choices={ledger.canPropose ? ["VFU", "VFM"] : []} />
+          choices={ledger.canPropose && !card.purchase ? ["VFU", "VFM"] : []} />
+        {(card.purchase || ledger.treatment !== "review") &&
+          <FiscalAction {...actions} kind="voucher" decision={card.purchase} />}
+        {(card.expiry || (card.purchase && !!ledger.expiryReview)) &&
+          <FiscalAction {...actions} kind="expiry" decision={card.expiry} />}
       </>}
     </article>
   );
@@ -920,7 +1013,7 @@ export default function MoloniOperationsPanel({ companyId, setLocked, onlyCards 
     vouchers ? "/moloni/special?kind=cards" + query : "", version);
   const { data, error } = vouchers ? cards : orders;
   const catalog = useAdminData<Draft>(
-    tab === "orders" || vouchers ? base + "/rules" : "",
+    tab !== "rules" ? base + "/rules" : "",
     version,
   );
   function refresh() {
@@ -1061,6 +1154,7 @@ export default function MoloniOperationsPanel({ companyId, setLocked, onlyCards 
                     )}
                     {item.account && (
                       <Rental
+                        enabled={!!catalog.data?.controls.find(c => c.kind === "deposit")?.enabled}
                         depositsOnly={depositsOnly}
                         companyId={companyId}
                         setLocked={lock}

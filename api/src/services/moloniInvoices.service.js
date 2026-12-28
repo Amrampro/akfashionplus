@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
+import { fingerprint, operationPlan } from "./moloniOperationDocuments.service.js";
 import { query } from "../config/database.js";
+import { receiptTotal } from "../models/moloniDecisions.model.js";
 import {
   moloniConfig,
   issuanceOpen,
@@ -57,8 +58,14 @@ export async function queuePaidOrder(connection, orderId) {
   );
 }
 
-const fingerprint = (plan) =>
-  createHash("sha256").update(JSON.stringify(plan)).digest("hex");
+const buildPlan = (c, job) => job.source_kind ? operationPlan(c,job) : receiptPlan(c,job);
+
+// Only these two internal tables share the claim/recover/finalize protocol.
+function target(job) {
+  return job.source_kind
+    ? { table:"moloni_operation_documents", key:"id", id:job.id }
+    : { table:"moloni_order_invoices", key:"order_id", id:job.order_id };
+}
 
 async function readyToSend(c, job, hash) {
   const config = moloniConfig();
@@ -73,12 +80,13 @@ async function readyToSend(c, job, hash) {
     (await invoicePolicy(job.company_id, c)).mode !== job.mode
   )
     throw new InvoiceProblem("paused");
-  if (fingerprint(await receiptPlan(c, job)) !== hash)
+  if (fingerprint(await buildPlan(c, job)) !== hash)
     throw new InvoiceProblem("orderChanged");
 }
 
 async function processOne(c, job, signal) {
-  const plan = await receiptPlan(c, job);
+  const {table,key,id} = target(job);
+  const plan = await buildPlan(c, job);
   const hash = fingerprint(plan);
   if (job.request_hash && job.request_hash !== hash)
     throw new InvoiceProblem("orderChanged");
@@ -90,8 +98,8 @@ async function processOne(c, job, signal) {
     // Persist BEFORE sending: after a crash, only look up this reference. A missing
     // response cannot prove that the remote system did not create the document.
     const [claimed] = await c.execute(
-      "UPDATE moloni_order_invoices SET phase='creating',request_hash=? WHERE order_id=? AND phase='pending'",
-      [hash, job.order_id],
+      `UPDATE ${table} SET phase='creating',request_hash=? WHERE ${key}=? AND phase='pending'`,
+      [hash, id],
     );
     if (claimed.affectedRows !== 1) return;
     doc = await sendReceipt(job, plan, signal);
@@ -103,9 +111,9 @@ async function processOne(c, job, signal) {
     // pass so any edit, refund, or pause in the meantime stops finalization.
     if (job.phase !== "finalizing") {
       await c.execute(
-        `UPDATE moloni_order_invoices SET phase='finalizing',document_id=?,
-        attempts=0,next_attempt_at=NOW(),last_error=NULL WHERE order_id=?`,
-        [doc.documentId, job.order_id],
+        `UPDATE ${table} SET phase='finalizing',document_id=?,
+        attempts=0,next_attempt_at=NOW(),last_error=NULL WHERE ${key}=?`,
+        [doc.documentId, id],
       );
       return;
     }
@@ -115,12 +123,13 @@ async function processOne(c, job, signal) {
     if (doc.status !== 1) throw new InvoiceProblem("uncertain");
   }
   const issued = doc.status === 1;
-  const number = issued ? "FR " + doc.documentSetName + "/" + doc.number : null;
+  const number = issued ? (job.document_type ?? "FR") + " " + doc.documentSetName + "/" + doc.number : null;
   await c.execute(
-    `UPDATE moloni_order_invoices SET phase=?, document_id=?, document_number=?,
-     last_error=NULL,next_attempt_at=NULL WHERE order_id=?`,
-    [issued ? "issued" : "draft", doc.documentId, number, job.order_id],
+    `UPDATE ${table} SET phase=?, document_id=?, document_number=?,
+     last_error=NULL,next_attempt_at=NULL WHERE ${key}=?`,
+    [issued ? "issued" : "draft", doc.documentId, number, id],
   );
+  if (job.source_kind) return;
   await recordActivity(
     {
       companyId: job.company_id,
@@ -157,7 +166,8 @@ async function attempt(c, job) {
             ? "referenceConflict"
             : "unavailable";
     const retry = transient.has(reason) && job.attempts < 6;
-    await recordActivity(
+    const {table,key,id} = target(job);
+    if (!job.source_kind) await recordActivity(
       {
         companyId: job.company_id,
         kind: "FR",
@@ -169,13 +179,13 @@ async function attempt(c, job) {
       c,
     );
     await c.execute(
-      `UPDATE moloni_order_invoices SET last_error=?,attempts=attempts+1,
-      next_attempt_at=IF(?,TIMESTAMPADD(SECOND,?,NOW()),NULL) WHERE order_id=?`,
+      `UPDATE ${table} SET last_error=?,attempts=attempts+1,
+      next_attempt_at=IF(?,TIMESTAMPADD(SECOND,?,NOW()),NULL) WHERE ${key}=?`,
       [
         reason,
         Number(retry),
         30 * 2 ** Math.min(job.attempts, 6),
-        job.order_id,
+        id,
       ],
     );
   }
@@ -191,6 +201,17 @@ export async function processDueInvoices() {
     const current = await invoicePolicy(companyId, c);
     if (current.mode !== mode) return;
     const cutoff = mode === "issue" ? current.policy.startsAt : 0;
+    if (mode === "issue" && (process.env.MOLONI_DEPOSIT_APPROVAL || process.env.MOLONI_GIFT_CARD_APPROVAL)) {
+      const [events] = await c.execute(
+        `SELECT * FROM moloni_operation_documents WHERE company_id=? AND fiscal_revision=?
+         AND phase IN ('pending','creating','finalizing') AND next_attempt_at<=NOW()
+         AND document_type IN ('FT','FR') AND event_ms BETWEEN ? AND ?
+         AND ((?=1 AND source_kind='supplement') OR (?=1 AND source_kind IN ('voucher','expiry')))
+         ORDER BY next_attempt_at,id LIMIT 5`,
+        [companyId,current.revision,cutoff,Date.now(),Number(!!process.env.MOLONI_DEPOSIT_APPROVAL),
+          Number(!!process.env.MOLONI_GIFT_CARD_APPROVAL)]);
+      for (const event of events) await attempt(c,{...event,mode,cutoff});
+    }
     for (let i = 0; i < 10; i++) {
       const [[job]] = await c.execute(
         `SELECT j.* FROM moloni_order_invoices j JOIN moloni_connections m ON m.company_id=j.company_id
@@ -209,7 +230,7 @@ export async function processDueInvoices() {
 
 export async function issuedInvoice(orderId, userId) {
   const [invoice] = await query(
-    `SELECT j.company_id,j.document_id,j.document_number,j.reference,o.total_eur
+    `SELECT j.company_id,j.document_id,j.document_number,j.reference,${receiptTotal} AS total_eur
     FROM moloni_order_invoices j JOIN orders o ON o.id=j.order_id
     WHERE j.company_id=:companyId AND j.order_id=:orderId AND j.phase='issued'
     AND (:userId IS NULL OR o.user_id=:userId)`,

@@ -1,4 +1,5 @@
 import { voucherLedger } from "../services/moloniVouchers.service.js";
+import { decisions } from "./moloniDecisions.model.js";
 import { taxReviews } from "./moloniReviews.model.js";
 import { transaction } from "../config/database.js";
 
@@ -17,11 +18,15 @@ export function listVouchers(companyId, page, search = "") {
     );
     const pageRows = rows.slice(0, 12);
     const accounts = await voucherAccounts(c, companyId, pageRows.map((p) => p.cardId));
+    const ids = pageRows.map(p => p.id);
+    const purchases = await decisions(c,companyId,"voucher",ids);
+    const expiries = await decisions(c,companyId,"expiry",ids);
     const items = pageRows.map(({ id, reference, amount, cardId }) => {
       const ledger = accounts.get(cardId);
       if (!ledger || ledger.issueId !== id)
         return { id, reference, amount, state: "cardReview", issues: ["voucherOrigin"] };
       return { id, reference, amount, state: ledger.state, review: ledger.review,
+        purchase:purchases.get(id), expiry:expiries.get(id),
         balance: ledger.balance / 100, reserved: ledger.reserved / 100,
         expiresAt: ledger.expiresAt, ledger };
     });
@@ -74,7 +79,7 @@ export async function voucherAccounts(c, companyId, cardIds) {
       review, settings?.revision);
     accounts.set(card.id, {
       ...ledger, review: ledger.issueId ? review : undefined, paidAt: issue?.paidAt,
-      expiresAt: card.expiresAt, balance: card.balance, reserved: card.reserved,
+      expiresAt: card.expiresAt, initial: card.initial, balance: card.balance, reserved: card.reserved,
     });
   }
   return accounts;
