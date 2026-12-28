@@ -145,14 +145,22 @@ export function splitShipping(shipping, items) {
         kinds.indexOf(a.kind) - kinds.indexOf(b.kind) ||
         (a.rate ?? 0) - (b.rate ?? 0),
     );
+  const shares = freightShares(shipping, buckets);
+  if (!shares) return null;
+  return buckets.map(({ kind, rate }, i) => ({
+    kind, gross: shares[i], ...(rate !== undefined && { rate }),
+  })).filter((p) => p.gross);
+}
+
+// Inputs must already be in deterministic tie-break order. Keep zero shares
+// so that the second pass (within a margin regime) stays aligned by item.
+function freightShares(shipping, buckets) {
   const total = buckets.reduce((a, b) => a + b.gross, 0);
   if (!amount(total) || total === 0) return null;
   const denominator = BigInt(total);
-  const parts = buckets.map(({ kind, rate, gross: n }) => {
+  const parts = buckets.map(({ gross: n }) => {
     const numerator = BigInt(n) * BigInt(shipping);
     return {
-      kind,
-      rate,
       gross: Number(numerator / denominator),
       remainder: numerator % denominator,
     };
@@ -160,11 +168,7 @@ export function splitShipping(shipping, items) {
   const left = shipping - parts.reduce((sum, p) => sum + p.gross, 0);
   const sorted = [...parts].sort((a, b) => Number(b.remainder - a.remainder));
   for (let i = 0; i < left; i++) sorted[i].gross++;
-  return parts
-    .filter((p) => p.gross)
-    .map(({ kind, gross, rate }) =>
-      rate === undefined ? { kind, gross } : { kind, gross, rate },
-    );
+  return parts.map((p) => p.gross);
 }
 
 export function rentalAccount(item, entries, continental) {
@@ -304,7 +308,8 @@ export function prepareOperation(order, items, entries, rates = []) {
     }
     rows.push(row);
   }
-  const freight = splitShipping(order.shipping, rows);
+  const freight = order.shipping && order.fulfillment !== "delivery"
+    ? null : splitShipping(order.shipping, rows);
   if (
     !freight ||
     items.reduce((sum, i) => sum + i.total, 0) +
@@ -317,6 +322,17 @@ export function prepareOperation(order, items, entries, rates = []) {
     ...part,
     vat: part.rate ? inclusive(part.gross, part.rate) : null,
   }));
+  const usedPort = shipping.find((s) => s.kind === "second_hand");
+  if (usedPort && !review) {
+    const used = rows.filter((r) => r.kind === "second_hand" && r.gross > 0)
+      .sort((a, b) => a.id - b.id);
+    // Never present a whole group as M13 on the evidence of just one lot.
+    if (used.length && used.every((r) => r.margin != null)) {
+      const shares = freightShares(usedPort.gross, used);
+      usedPort.marginPreview = true;
+      used.forEach((r, i) => { r.marginWithShipping = r.margin + shares[i]; });
+    }
+  }
   return {
     id: order.id,
     reference: order.reference,

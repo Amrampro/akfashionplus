@@ -68,6 +68,7 @@ type Account = {
 type Line = {
   kind: string;
   gross: number;
+  marginPreview?: boolean;
   vat: number | null;
   rate: number | null;
 };
@@ -90,6 +91,7 @@ type Item = Line & {
   m13: boolean;
   review?: Review;
   margin?: number;
+  marginWithShipping?: number;
 };
 type Order = {
   id: number;
@@ -462,6 +464,9 @@ function DraftRules({ companyId, setLocked }: Props) {
               {label(enabled ? "control.on" : "control.off")}
             </dd>
             <dd>
+              {kind === "shipping" && !issues.includes("service") && !issues.includes("sharedService") && (
+                <strong>{label("control.shippingLinked")}{issues.length > 0 && " · "}</strong>
+              )}
               {kind === "giftCard" && !issues.includes("payment") && !issues.includes("sharedPayment") && (
                 <strong>{label("control.linked")}{issues.length > 0 && " · "}</strong>
               )}
@@ -872,7 +877,8 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
                     )}
                     {item.margin != null && (
                       <p>
-                        {label("grossMargin")} : {money(item.margin)}
+                        {label(item.marginWithShipping != null ? "marginWithShipping" : "grossMargin")} :{" "}
+                        {money(item.marginWithShipping ?? item.margin)}
                       </p>
                     )}
                     <TaxReview
@@ -909,7 +915,7 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
                       {t["moloni.fiscal.shipping"]} · {label(line.kind)}
                     </b>
                     <span>{money(line.gross)}</span>
-                    <span>{fiscal(line)}</span>
+                    <span>{line.marginPreview ? label("shippingMargin") : fiscal(line)}</span>
                   </div>
                 ))}
                 {order.shippingTotal > 0 && !order.shipping.length && (

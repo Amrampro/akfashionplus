@@ -13,6 +13,7 @@ import { db } from "../src/config/database.js";
 import { issueApproved, moloniRequest } from "../src/services/moloni.service.js";
 import { processDueInvoices, queuePaidOrder, retryInvoice } from "../src/services/moloniInvoices.service.js";
 import {
+  checkService,
   isPortugueseConsumer,
   receiptPlan,
   sendReceipt,
@@ -35,6 +36,9 @@ function setup(t, now) {
     MOLONI_INVOICE_MODE: "issue",
     MOLONI_INVOICE_FISCAL_REVISION: "3",
     MOLONI_ISSUE_APPROVAL: "57:3",
+    MOLONI_SHIPPING_START_DATE: "",
+    MOLONI_SHIPPING_APPROVAL: "",
+    MOLONI_RENTAL_PRODUCT_ID: "",
   };
   t.after(() => { process.env = previous; });
   t.mock.timers.enable({ apis: ["Date"], now });
@@ -97,7 +101,7 @@ test("a draft with an early, missing or invalid issue date cannot be finalized o
   assert.doesNotThrow(() => verify("2027-01-01T00:00:00Z"));
 });
 
-function preparePT({ order, billing, condition = "new", zone = "PT", rules, mode = "draft", items, paid, evidence = true } = {}) {
+function preparePT({ order, billing, condition = "new", zone = "PT", rules, mode = "draft", items, paid, evidence = true, proposal } = {}) {
   const rows = [
     [{
       payment_status: "paid", status: "paid", paidAt: midnight, total_eur: 123,
@@ -124,6 +128,7 @@ function preparePT({ order, billing, condition = "new", zone = "PT", rules, mode
     ...(condition==="second_hand" || items?.some(i=>i.condition_type==="second_hand") ? [evidence?[{id:4,cost:3000}]:[]]:[]),
     paid ?? [{ method: "stripe", amount: 123 }],
   ];
+  if (proposal) rows.splice(4, 0, rows[1], [proposal], [], []);
   return receiptPlan({ execute: async () => [rows.shift()] }, { ...job, mode });
 }
 
@@ -173,6 +178,67 @@ test("PT mappings refuse an unexpected VAT rate or exemption, and never issue M1
   assert.equal(network.mock.callCount(), 0);
 });
 
+const shippingProposal = {
+  id: 5, revision: 3, rules: {
+    shippingSale: { document: "FR", reason: "Portes", moloni: "", saft: "" },
+    shippingUsed: { document: "FR", reason: "Margem", moloni: "M13", saft: "M13" },
+  },
+};
+
+test("delivery uses the settled freight once, from its Lisbon cutoff, without authorising other operations", async (t) => {
+  const start = Date.parse("2027-06-30T23:00:00Z");
+  const network = setup(t, start);
+  process.env.MOLONI_SHIPPING_PRODUCT_ID = "11";
+  process.env.MOLONI_SHIPPING_START_DATE = "2027-07-01";
+  const args = {
+    mode: "issue", billing: { country: "PT", customerId: 8 }, proposal: shippingProposal,
+    order: { paidAt: start, subtotal_eur: 116.85, shipping_total_eur: 6.15 },
+    items: [{ id: 2, variantId: 2, remoteId: 4, item_type: "purchase", condition_type: "new",
+      product_name: "AK", qty: 1, total: 116.85, price: 116.85 }],
+  };
+  await assert.rejects(preparePT(args), /operationsReview/);
+  process.env.MOLONI_SHIPPING_APPROVAL = "57:3:5";
+  const result = await preparePT(args);
+  assert.deepEqual(result.shippingService, { productId: 11, taxId: 1 });
+  assert.equal(result.data.products.length, 2);
+  const port = result.data.products[1];
+  assert.deepEqual([port.productId, port.price, port.qty, port.movedStock, port.taxes[0].value],
+    [11, 5, 1, false, 23]);
+  assert.equal(result.data.payments[0].value, 123);
+  assert.equal(result.total, 12300);
+  await assert.rejects(preparePT({ ...args, order: { ...args.order, paidAt: start - 1 } }), /operationsReview/);
+  await assert.rejects(preparePT({ ...args, proposal: { ...shippingProposal, id: 6 } }), /operationsReview/);
+  await assert.rejects(preparePT({ ...args, paid: [{ method: "gift_card", amount: 123 }] }), /operationsReview/);
+  for (const change of [{ fulfillment_type: "pickup", branchCountry: "PT" },
+    { shipping_total_eur: 6.151 }, { shipping_total_eur: -1 }, { shipping_total_eur: 6.16 }])
+    await assert.rejects(preparePT({ ...args, order: { ...args.order, ...change } }), /lineAmount/);
+  process.env.MOLONI_SHIPPING_PRODUCT_ID = "4";
+  await assert.rejects(preparePT(args), /service/);
+  process.env.MOLONI_SHIPPING_PRODUCT_ID = "11e0";
+  await assert.rejects(preparePT(args), /operationsReview/);
+  assert.equal(network.mock.callCount(), 0);
+});
+
+test("delivery verifies the real service identity, stock and VAT with a read-only product query", async (t) => {
+  const network = setup(t, midnight);
+  const service = { productId: 11, type: 2, visible: 1, hasStock: false, reference: "AK-S-PORTES-PT",
+    exemptionReason: null, taxes: [{ tax: { taxId: 1, value: 23 } }] };
+  let product = service;
+  network.mock.mockImplementation(async (_, init) => {
+    const body = JSON.parse(init.body);
+    assert.match(body.query, /^query ShippingAK/);
+    assert.deepEqual(body.variables, { companyId: 57, productId: 11 });
+    return { ok: true, json: async () => ({ data: { product: { data: product } } }) };
+  });
+  await checkService(57, 11, 1);
+  for (const change of [{ productId: 7 }, { type: 1 }, { hasStock: true }, { visible: 0 },
+    { reference: "AK-S-OTHER" }, { exemptionReason: "M13" }, { taxes: [] },
+    { taxes: [{ tax: { taxId: 1, value: 6 } }] }, { taxes: [{ tax: { taxId: 2, value: 23 } }] }]) {
+    product = { ...service, ...change };
+    await assert.rejects(checkService(57, 11, 1), /shipping|service/);
+  }
+});
+
 test("mixed shipping uses the underlying regimes and never inherits an unrelated flat rate", async (t) => {
   const network = setup(t, midnight);
   process.env.MOLONI_SHIPPING_PRODUCT_ID="11";
@@ -193,6 +259,10 @@ test("mixed shipping uses the underlying regimes and never inherits an unrelated
   assert.equal(data.products[3].price,1);
   await assert.rejects(preparePT({...args,mode:"issue"}),/operationsReview/);
   await assert.rejects(preparePT({...args,order:{...args.order,postalCode:"9000-001"}}),/destination/);
+  await assert.rejects(preparePT({...args,evidence:false}),/operationsReview/);
+  process.env.MOLONI_SHIPPING_START_DATE = "2027-01-01";
+  process.env.MOLONI_SHIPPING_APPROVAL = "57:3:5";
+  await assert.rejects(preparePT({...args,mode:"issue",proposal:shippingProposal}),/specialCase/);
   assert.equal(network.mock.callCount(),0);
 });
 

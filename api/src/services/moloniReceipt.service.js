@@ -161,9 +161,13 @@ export async function receiptPlan(connection, job) {
   if (lines.some(i => i.giftStatus || i.is_gift))
     throw new InvoiceProblem("operationsReview");
   const subtotal = lines.reduce((sum, i) => sum + cents(i.total), 0);
+  const shipping = cents(order.shipping_total_eur);
   requireValue(
-    subtotal === cents(order.subtotal_eur) &&
-      subtotal + cents(order.shipping_total_eur) === cents(order.total_eur),
+    Number.isSafeInteger(shipping) && shipping >= 0 &&
+      shipping / 100 === order.shipping_total_eur &&
+      (!shipping || order.fulfillment_type === "delivery") &&
+      subtotal === cents(order.subtotal_eur) &&
+      subtotal + shipping === cents(order.total_eur),
     "lineAmount",
   );
   const items = [];
@@ -171,11 +175,11 @@ export async function receiptPlan(connection, job) {
   const loadProposal = () => readOperationRules(companyId, connection);
   if (job.mode !== "draft") {
     const required = [];
-    if (order.shipping_total_eur) required.push("shipping");
+    if (shipping) required.push("shipping");
     if (lines.some(i => i.item_type === "rental")) required.push("rental");
     if (lines.some(i => i.item_type === "rental" && i.rental_deposit_eur))
       required.push("deposit");
-    requireValue(await operationsAllowed(required, settings, loadProposal), "operationsReview");
+    requireValue(await operationsAllowed(required, settings, loadProposal, order.paidAt), "operationsReview");
   }
   const used=lines.filter(i=>i.condition_type==="second_hand" && i.item_type==="purchase");
   if(used.length) {
@@ -184,10 +188,9 @@ export async function receiptPlan(connection, job) {
     requireValue(used.every(i=>lots.has(i.id)),"operationsReview");
   }
   function service(kind, name, qty, price, total, regime) {
-    const remoteId = Number(
-      process.env["MOLONI_" + kind.toUpperCase() + "_PRODUCT_ID"],
-    );
-    requireValue(positiveId(remoteId), kind);
+    const raw = process.env["MOLONI_" + kind.toUpperCase() + "_PRODUCT_ID"];
+    const remoteId = Number(raw);
+    requireValue(positiveId(remoteId) && String(remoteId) === raw, kind);
     requireValue(
       !items.some((i) => i.remoteId === remoteId && i.kind !== kind),
       "service",
@@ -235,10 +238,16 @@ export async function receiptPlan(connection, job) {
       });
     }
   }
-  if (order.shipping_total_eur > 0) {
-    const parts = splitShipping(cents(order.shipping_total_eur),
+  let shippingService;
+  if (shipping) {
+    // Use the amount captured at checkout, never today's tariff or the service list price.
+    const parts = splitShipping(shipping,
       items.map(i => ({kind:i.kind,gross:cents(i.total)})));
-    requireValue(parts, "lineAmount");
+    requireValue(parts?.reduce((sum, p) => sum + p.gross, 0) === shipping, "lineAmount");
+    requireValue(portugueseSaleRule(catalog, draft, "sale"), "taxRule");
+    const productId = Number(process.env.MOLONI_SHIPPING_PRODUCT_ID);
+    requireValue(productId !== Number(process.env.MOLONI_RENTAL_PRODUCT_ID), "service");
+    shippingService = { productId, taxId: Number(draft["PT.sale"].slice(4)) };
     const names = {sale:"venda",second_hand:"segunda mão",rental:"aluguer"};
     for (const {kind,gross} of parts)
       service("shipping", "Portes de envio · " + names[kind], 1, gross/100, gross/100, kind);
@@ -273,6 +282,7 @@ export async function receiptPlan(connection, job) {
     total: cents(order.total_eur),
     userId: order.user_id,
     variants: items.map((i) => i.variantId ?? null),
+    ...(shippingService && { shippingService }),
     destination: "PT",
     data: {
       ourReference: job.reference,
@@ -331,6 +341,31 @@ export function isPortugueseConsumer(c) {
     (c.vat === null || (typeof c.vat === "string" && !c.vat.trim()));
 }
 
+// The same read-only verification runs in the deployment diagnostic and
+// immediately before the worker writes a draft or closes it.
+export async function checkService(companyId, productId, shippingTaxId, signal) {
+  requireValue(positiveId(productId), "service");
+  const { data: p } = await request(
+    companyId,
+    "product",
+    `query ShippingAK($companyId:Int!,$productId:Int!){
+    product(companyId:$companyId,productId:$productId){
+      errors {field msg}
+      data {productId reference type visible hasStock exemptionReason taxes {tax {taxId value}}}
+    }}`,
+    { productId },
+    signal,
+  );
+  requireValue(p?.productId === productId && p.type === 2 &&
+    p.visible === 1 && p.hasStock === false, "service");
+  if (shippingTaxId !== undefined) {
+    const tax = p.taxes?.[0]?.tax;
+    requireValue(p.reference === "AK-S-PORTES-PT" && !text(p.exemptionReason) &&
+      positiveId(shippingTaxId) && p.taxes?.length === 1 &&
+      tax?.taxId === shippingTaxId && tax.value === 23, "shipping");
+  }
+}
+
 export async function checkReceiptAccount(job, plan, signal) {
   const id = job.company_id;
   const { documentSetId, customerId } = plan.data;
@@ -372,23 +407,9 @@ export async function checkReceiptAccount(job, plan, signal) {
       ),
       "service",
     );
-    const { data: p } = await request(
-      id,
-      "product",
-      `query ShippingAK($companyId:Int!,$productId:Int!){
-      product(companyId:$companyId,productId:$productId){
-        errors {field msg} data {productId type visible hasStock}
-      }}`,
-      { productId },
-      signal,
-    );
-    requireValue(
-      p.productId === productId &&
-        p.type === 2 &&
-        p.visible === 1 &&
-        p.hasStock === false,
-      "service",
-    );
+    const taxId = plan.shippingService?.productId === productId
+      ? plan.shippingService.taxId : undefined;
+    await checkService(id, productId, taxId, signal);
   }
 }
 

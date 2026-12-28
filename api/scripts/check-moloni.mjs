@@ -20,6 +20,7 @@ import {
 import { invoiceConfig, invoicePolicy } from "../src/services/moloniIssuance.service.js";
 import { previewAutomaticProduct } from "../src/services/moloniEntities.service.js";
 import {
+  checkService,
   isPortugueseConsumer,
   portugueseSaleRule,
 } from "../src/services/moloniReceipt.service.js";
@@ -417,7 +418,7 @@ async function checkEntities(companyId) {
   await checkConsumer(companyId);
 }
 
-function reportControls(settings, proposal, catalog) {
+async function reportControls(settings, proposal, catalog) {
   const { draft } = reconcile(settings, catalog);
   const controls = operationControls({ ...settings, catalog, draft }, proposal);
   const labels = {
@@ -427,11 +428,26 @@ function reportControls(settings, proposal, catalog) {
     payment: "moyen de paiement absent du catalogue ou non associe",
     sharedPayment: "meme moyen que Stripe", approval: "sans autorisation",
     mismatch: "autorisation non concordante", workflow: "emission non disponible",
+    startDate: "date de debut absente ou invalide",
   };
   for (const control of controls) {
     const details = control.issues.map((code) => labels[code]);
     if (control.missing.length) details.push("regles a completer : " + control.missing.join(", "));
     console.log("[AKF-OPS]", labels[control.kind], control.enabled ? "ON" : "OFF", details.join(" ; "));
+  }
+  if (process.env.MOLONI_SHIPPING_PRODUCT_ID) {
+    const shipping = controls.find((c) => c.kind === "shipping");
+    const configured = !shipping.issues.some((i) => ["service", "sharedService", "vat"].includes(i));
+    if (check(configured, "[AKF-OPS] Service de livraison distinct et TVA associee")) {
+      const label = "[AKF-OPS] AK-S-PORTES-PT : service visible, sans stock, TVA 23 %";
+      try {
+        await checkService(settings.companyId, Number(process.env.MOLONI_SHIPPING_PRODUCT_ID),
+          Number(draft["PT.sale"].slice(4)), AbortSignal.timeout(15000));
+        check(true, label);
+      } catch {
+        check(false, label);
+      }
+    }
   }
   const card = controls.find((c) => c.kind === "giftCard");
   console.log("[AKF-OPS] Carte cadeau associee dans le catalogue et distincte de Stripe :",
@@ -472,7 +488,7 @@ async function checkTaxCodes() {
   report("ecarts avec le site", saved.reasons.filter((r) => r.available !== active.has(r.code)).map((r) => r.code));
   console.log("[AKF-CATALOG] TVA 23 % :", catalog.vat.some((t) => t.value === 23));
   const settings = await fiscalSettings(companyId);
-  reportControls(settings, saved, catalog);
+  await reportControls(settings, saved, catalog);
   console.log("[AKF-DB] Version serveur et brouillon alignes :",
     !!settings.savedAt && settings.revision === before.revision && !!saved.version && !saved.stale);
   console.log("[AKF-DB] Programmation au premier jour autorise :",
@@ -660,7 +676,7 @@ async function inspect() {
   check(portugueseSaleRule(catalog, draft, "sale"), "PT neuf : TVA 23 %");
   check(portugueseSaleRule(catalog, draft, "second_hand"), "PT occasion : motif M13");
   check(draft.priceBasis === "inclusive", "Prix TTC compatibles avec le total encaisse");
-  reportControls(settings, await readOperationRules(companyId), catalog);
+  await reportControls(settings, await readOperationRules(companyId), catalog);
   if (process.argv.includes("--entities")) {
     await checkEntities(companyId);
     return;

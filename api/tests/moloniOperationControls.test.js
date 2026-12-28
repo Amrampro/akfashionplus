@@ -29,7 +29,8 @@ test("the ordinary schedule never authorises any of the four operations", async 
   const states = operationControls(settings, proposal, env);
   assert.deepEqual(states.map((x) => x.kind), Object.keys(approvals));
   assert.ok(states.every((x) => !x.enabled && !x.missing.length));
-  for (const state of states) assert.deepEqual(state.issues, ["approval", "workflow"]);
+  for (const state of states)
+    assert.deepEqual(state.issues, ["approval", state.kind === "shipping" ? "startDate" : "workflow"]);
   const load = () => assert.fail("unreleased operations must not load a proposal");
   assert.equal(await operationsAllowed([], settings, load), true);
   for (const kind of [...Object.keys(approvals), "gift", "unknown"])
@@ -42,7 +43,7 @@ test("approvals are isolated and bound to the exact company, revision and propos
     const states = operationControls(settings, proposal, { ...env, [key]: "57:3:5" });
     for (const state of states) {
       assert.equal(state.issues.includes("approval"), state.kind !== kind);
-      assert.ok(state.issues.includes("workflow") && !state.enabled);
+      assert.ok(state.issues.includes(state.kind === "shipping" ? "startDate" : "workflow") && !state.enabled);
     }
     for (const value of ["true", "57:3", "58:3:5", "57:2:5", "57:3:4"]) {
       const state = operationControls(settings, proposal, { ...env, [key]: value })
@@ -50,6 +51,23 @@ test("approvals are isolated and bound to the exact company, revision and propos
       assert.ok(state.issues.includes("mismatch") && !state.enabled);
     }
   }
+});
+
+test("delivery needs a valid independent Lisbon date, saved rules and matching approval", () => {
+  const ready = { ...env, MOLONI_SHIPPING_START_DATE: "2027-01-02", MOLONI_SHIPPING_APPROVAL: "57:3:5" };
+  const shipping = (overrides = {}, p = proposal) =>
+    operationControls(settings, p, { ...ready, ...overrides }).find((s) => s.kind === "shipping");
+  assert.equal(shipping().enabled, true);
+  for (const date of ["", "2026-12-31", "2027-02-29", "2027-01-01T00:00:00Z"])
+    assert.equal(shipping({ MOLONI_SHIPPING_START_DATE: date }).enabled, false);
+  for (const value of ["", "true", "57:3", "58:3:5", "57:2:5", "57:3:4"])
+    assert.equal(shipping({ MOLONI_SHIPPING_APPROVAL: value }).enabled, false);
+  for (const key of ["shippingSale", "shippingUsed"]) {
+    const rules = { ...proposal.rules, [key]: undefined };
+    assert.equal(shipping({}, { ...proposal, rules }).enabled, false);
+  }
+  assert.equal(shipping({ MOLONI_SHIPPING_PRODUCT_ID: "12" }).enabled, false);
+  assert.equal(shipping({}, { ...proposal, stale: true }).enabled, false);
 });
 
 test("missing, stale and cross-company proposals cannot qualify", () => {

@@ -225,6 +225,26 @@ test("mixed freight conserves every cent and never weights a guarantee", () => {
   assert.equal(op.rows[2].vat, 2300);
 });
 
+test("freight increases only documented margin previews and preserves cents per lot", () => {
+  const order = { ...pt, shipping: 7, total: 36907, paid: 36907 };
+  const used = { ...sale, id: 2, condition: "second_hand", cost: 8000, m13: true };
+  const lines = [sale, { ...used, id: 3 }, used];
+  for (const items of [lines, [...lines].reverse()]) {
+    const preview = prepareOperation(order, items, []);
+    assert.deepEqual(preview.shipping.map((p) => [p.gross, p.vat, p.marginPreview]),
+      [[2, 0, undefined], [5, null, true]]);
+    assert.equal(preview.rows.find((r) => r.id === 2).marginWithShipping, 4303);
+    assert.equal(preview.rows.find((r) => r.id === 3).marginWithShipping, 4302);
+  }
+  for (const change of [{ m13: false }, { cost: 0 }, { review: { treatment: "M99" } }]) {
+    const p = prepareOperation(order, [sale, lines[1], { ...used, ...change }], []);
+    assert.equal(p.shipping[1].marginPreview, undefined);
+    assert.ok(p.rows.every((r) => r.marginWithShipping === undefined));
+  }
+  const pickup = prepareOperation({ ...order, fulfillment: "pickup" }, lines, []);
+  assert.ok(pickup.review && !pickup.shipping.length);
+});
+
 test("advance VAT comes off only once; compensation, service and deposit refund stay separate", () => {
   const item = { gross: 12300, deposit: 20000, paidAt: 1, collectedAt: 2 };
   const events = [
