@@ -925,15 +925,17 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
               <article key={order.id} className="admin-panel">
                 <div className="moloni-meta">
                   <strong>
-                    {order.reference} · {order.country} · {label(order.market)}{" "}
-                    {!depositsOnly && " · " + money(order.total)}
+                    {order.reference}{order.country && " · " + order.country}
+                    {!depositsOnly && " · " + label(order.market) + " · " + money(order.total)}
                   </strong>
                   {!!order.paidAt && <span>{date(order.paidAt)}</span>}
                 </div>
                 {!order.continental && (
                   <p>
                     {label(
-                      order.market === "domestic" ? "territory" : "conditions",
+                      depositsOnly
+                        ? !order.country ? "depositCountry" : order.country === "PT" ? "depositPostal" : "depositOutside"
+                        : order.market === "domestic" ? "territory" : "conditions",
                     )}
                   </p>
                 )}
@@ -973,7 +975,12 @@ export default function MoloniOperationsPanel({ companyId, setLocked }: Props) {
                       previous={item.review}
                       disabled={editing || order.review}
                     />}
-                    {depositsOnly && !item.account && <p>{label("depositReview")}</p>}
+                    {depositsOnly && !item.account && (
+                      <p>
+                        <strong>{label("deposit")} : {money(item.deposit)}</strong>
+                        {" · "}{label("depositHistory")}
+                      </p>
+                    )}
                     {item.account && (
                       <Rental
                         depositsOnly={depositsOnly}
