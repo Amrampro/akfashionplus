@@ -39,6 +39,9 @@ function setup(t, now) {
     MOLONI_SHIPPING_START_DATE: "",
     MOLONI_SHIPPING_APPROVAL: "",
     MOLONI_RENTAL_PRODUCT_ID: "",
+    MOLONI_RENTAL_VAT: "",
+    MOLONI_RENTAL_APPROVAL: "",
+    MOLONI_RENTAL_START_DATE: "",
   };
   t.after(() => { process.env = previous; });
   t.mock.timers.enable({ apis: ["Date"], now });
@@ -237,6 +240,64 @@ test("delivery verifies the real service identity, stock and VAT with a read-onl
     product = { ...service, ...change };
     await assert.rejects(checkService(57, 11, 1), /shipping|service/);
   }
+});
+
+test("rental service is separate from shipping and must be a non-stock mainland service", async t => {
+  const network = setup(t, midnight);
+  const data = { productId: 12, type: 2, visible: 1, hasStock: false, reference: "AK-S-ALUGUER-PT",
+    taxes: [{ tax: { taxId: 1, value: 23 } }] };
+  network.mock.mockImplementation(async () => ({
+    ok: true, json: async () => ({ data: { product: { data } } }),
+  }));
+  const verify = () => checkService(57, 12, 1, undefined, "rental");
+  await verify();
+  await assert.rejects(checkService(57, 12, 1), /shipping/);
+  data.hasStock = true;
+  await assert.rejects(verify(), /service/);
+  data.hasStock = false;
+  data.taxes[0].tax.value = 6;
+  await assert.rejects(verify(), /rental/);
+});
+
+test("only direct rental settlement passes a separate cutoff, never a prepayment or guarantee", async t => {
+  const paidAt = midnight + 3 * 86400000;
+  const network = setup(t, paidAt);
+  Object.assign(process.env, {
+    MOLONI_RENTAL_VAT: "57:3:1", MOLONI_RENTAL_PRODUCT_ID: "12",
+    MOLONI_RENTAL_START_DATE: "2027-01-04", MOLONI_SHIPPING_PRODUCT_ID: "11",
+  });
+  const item = { id: 8, item_type: "rental", product_name: "Fato", variantId: 4, qty: 2,
+    rental_days: 3, duration: 3, rental_status: "returned", rental_price_per_day_eur: 20.5,
+    price: 20.5, total: 123, rental_deposit_eur: 0, collectedAt: midnight, returnedAt: paidAt,
+    startDate: "2027-01-01", endDate: "2027-01-04" };
+  const rules = { ...shippingProposal.rules,
+    rental: { document: "FT", reason: "Aluguer", moloni: "", saft: "" },
+    advance: { document: "FT", reason: "Adiantamento", moloni: "", saft: "" } };
+  const args = { mode: "issue", order: { paidAt }, billing: { country: "PT", customerId: 8 },
+    items: [item], proposal: { ...shippingProposal, rules } };
+  await assert.rejects(preparePT(args), /operationsReview/);
+  process.env.MOLONI_RENTAL_APPROVAL = "57:3:5";
+  const result = await preparePT(args);
+  assert.deepEqual(result.rentalService, { productId: 12, taxId: 1 });
+  const line = result.data.products[0];
+  assert.deepEqual([line.productId, line.qty, line.movedStock, line.taxes[0].value], [12, 6, false, 23]);
+  assert.equal(Math.round(line.qty * line.price * 123), 12300);
+  assert.equal(result.data.payments[0].value, 123);
+  assert.equal(result.data.status, 0);
+  await assert.rejects(preparePT({ ...args, order: { paidAt: paidAt - 1 } }), /operationsReview/);
+  for (const change of [{ returnedAt: paidAt + 1 }, { returnedAt: null, rental_status: "active" },
+    { hasAdvance: 1 }, { rental_status: "damaged" }, { rental_deposit_eur: 3, price: 20, rental_price_per_day_eur: 20 }])
+    await assert.rejects(preparePT({ ...args, items: [{ ...item, ...change }] }), /operationsReview/);
+  await assert.rejects(preparePT({ ...args, items: [{ ...item, duration: 1 }] }), /specialCase/);
+  const withPort = { ...args, order: { paidAt, total_eur: 129.15, paid_total_eur: 129.15,
+    shipping_total_eur: 6.15 }, paid: [{ method: "stripe", amount: 129.15 }] };
+  await assert.rejects(preparePT(withPort), /operationsReview/);
+  process.env.MOLONI_SHIPPING_APPROVAL = "57:3:5";
+  process.env.MOLONI_SHIPPING_START_DATE = "2027-01-04";
+  const combined = await preparePT(withPort);
+  assert.deepEqual(combined.data.products.map(p => p.productId), [12, 11]);
+  assert.equal(combined.total, 12915);
+  assert.equal(network.mock.callCount(), 0);
 });
 
 test("mixed shipping uses the underlying regimes and never inherits an unrelated flat rate", async (t) => {

@@ -6,7 +6,7 @@ import {
   moloniRequest,
 } from "./moloni.service.js";
 import { fiscalSettings } from "./moloniFiscal.service.js";
-import { mainland, splitShipping } from "./moloniOperations.service.js";
+import { mainland, rentalTiming, splitShipping } from "./moloniOperations.service.js";
 import { operationsAllowed } from "./moloniOperationControls.service.js";
 import { readOperationRules } from "../models/moloniOperations.model.js";
 import { saleMarginEvidence } from "../models/openingLot.model.js";
@@ -30,9 +30,9 @@ export function portugueseSaleRule(catalog, draft, kind) {
     catalog.exemptions.some((t) => t.code === "M13");
 }
 
-function invoiceLine(item, ordering, { catalog, draft }) {
+function invoiceLine(item, ordering, { catalog, draft, rentalVatId }) {
   const regime = item.regime ?? item.kind;
-  const rule = draft["PT." + regime];
+  const rule = regime === "rental" ? "vat:" + rentalVatId : draft["PT." + regime];
   if (regime === "sale" || regime === "second_hand")
     requireValue(portugueseSaleRule(catalog, draft, regime), "taxRule");
   const vat = catalog.vat.find((t) => "vat:" + t.id === rule);
@@ -143,6 +143,9 @@ export async function receiptPlan(connection, job) {
        i.unit_price_eur AS price,i.line_total_eur AS total,l.remote_id AS remoteId,
        i.rental_days,i.rental_price_per_day_eur,i.rental_deposit_eur,i.rental_status,
        UNIX_TIMESTAMP(i.rental_picked_up_at)*1000 AS collectedAt,
+       UNIX_TIMESTAMP(i.rental_returned_at)*1000 AS returnedAt,
+       EXISTS (SELECT 1 FROM moloni_rental_entries e WHERE e.company_id=?
+         AND e.order_item_id=i.id AND e.kind='advance') AS hasAdvance,
        DATE_FORMAT(i.rental_start_date,'%Y-%m-%d') AS startDate,
        DATEDIFF(i.rental_end_date,i.rental_start_date) AS duration,
        DATE_FORMAT(i.rental_end_date,'%Y-%m-%d') AS endDate,
@@ -150,7 +153,7 @@ export async function receiptPlan(connection, job) {
      FROM order_items i LEFT JOIN moloni_entity_links l ON l.company_id=? AND l.kind='variant'
        AND l.local_id=i.product_variant_id LEFT JOIN order_gifts g ON g.order_item_id=i.id
        WHERE i.order_id=? ORDER BY i.id`,
-    [companyId, orderId],
+    [companyId, companyId, orderId],
   );
   requireValue(
     lines.length &&
@@ -197,12 +200,13 @@ export async function receiptPlan(connection, job) {
     );
     items.push({ kind, name, qty, price, total, remoteId, regime });
   }
+  let rentalService;
   for (const i of lines) {
     const name = [i.product_name, i.size, i.color].filter(Boolean).join(" · ");
     if (i.item_type === "rental") {
       requireValue(
           !i.giftStatus &&
-          positiveId(i.rental_days) &&
+          positiveId(i.qty) && positiveId(i.rental_days) &&
           i.rental_days === i.duration &&
           i.startDate &&
           i.endDate &&
@@ -213,14 +217,21 @@ export async function receiptPlan(connection, job) {
       const deposit = i.rental_deposit_eur;
       const fee = cents(i.price) * units;
       requireValue(
-        i.price === i.rental_price_per_day_eur &&
-          fee > 0 &&
+        i.price === i.rental_price_per_day_eur && cents(i.price) / 100 === i.price &&
+          Number.isSafeInteger(fee) && fee > 0 &&
           deposit >= 0 &&
           fee + cents(deposit) === cents(i.total),
         "lineAmount",
       );
       // Only a separate document can account for an advance or guarantee.
-      requireValue(!deposit && i.collectedAt && order.paidAt >= i.collectedAt, "operationsReview");
+      requireValue(!deposit && !i.hasAdvance && rentalTiming({
+        status: i.rental_status, collectedAt: i.collectedAt, returnedAt: i.returnedAt, paidAt: order.paidAt,
+      }) === "direct", "operationsReview");
+      requireValue(positiveId(settings.rentalVatId), "taxRule");
+      const productId = Number(process.env.MOLONI_RENTAL_PRODUCT_ID);
+      requireValue(productId !== Number(process.env.MOLONI_SHIPPING_PRODUCT_ID) &&
+        !lines.some((line) => line.remoteId === productId), "service");
+      rentalService = { productId, taxId: settings.rentalVatId };
       service(
         "rental",
         `Aluguer ${i.startDate} / ${i.endDate} · ${name}`,
@@ -283,6 +294,7 @@ export async function receiptPlan(connection, job) {
     userId: order.user_id,
     variants: items.map((i) => i.variantId ?? null),
     ...(shippingService && { shippingService }),
+    ...(rentalService && { rentalService }),
     destination: "PT",
     data: {
       ourReference: job.reference,
@@ -343,8 +355,9 @@ export function isPortugueseConsumer(c) {
 
 // The same read-only verification runs in the deployment diagnostic and
 // immediately before the worker writes a draft or closes it.
-export async function checkService(companyId, productId, shippingTaxId, signal) {
-  requireValue(positiveId(productId), "service");
+export async function checkService(companyId, productId, taxId, signal, kind = "shipping") {
+  requireValue(positiveId(productId) && positiveId(taxId) &&
+    ["shipping", "rental"].includes(kind), "service");
   const { data: p } = await request(
     companyId,
     "product",
@@ -358,12 +371,10 @@ export async function checkService(companyId, productId, shippingTaxId, signal) 
   );
   requireValue(p?.productId === productId && p.type === 2 &&
     p.visible === 1 && p.hasStock === false, "service");
-  if (shippingTaxId !== undefined) {
-    const tax = p.taxes?.[0]?.tax;
-    requireValue(p.reference === "AK-S-PORTES-PT" && !text(p.exemptionReason) &&
-      positiveId(shippingTaxId) && p.taxes?.length === 1 &&
-      tax?.taxId === shippingTaxId && tax.value === 23, "shipping");
-  }
+  const reference = kind === "rental" ? "AK-S-ALUGUER-PT" : "AK-S-PORTES-PT";
+  const tax = p.taxes?.[0]?.tax;
+  requireValue(p.reference === reference && !text(p.exemptionReason) &&
+    p.taxes?.length === 1 && tax?.taxId === taxId && tax.value === 23, kind);
 }
 
 export async function checkReceiptAccount(job, plan, signal) {
@@ -407,9 +418,10 @@ export async function checkReceiptAccount(job, plan, signal) {
       ),
       "service",
     );
-    const taxId = plan.shippingService?.productId === productId
-      ? plan.shippingService.taxId : undefined;
-    await checkService(id, productId, taxId, signal);
+    const rental = plan.rentalService?.productId === productId;
+    const service = rental ? plan.rentalService : plan.shippingService;
+    requireValue(service?.productId === productId, "service");
+    await checkService(id, productId, service.taxId, signal, rental ? "rental" : "shipping");
   }
 }
 

@@ -7,6 +7,7 @@ import {
   operations,
   prepareOperation,
   rentalAccount,
+  rentalTiming,
   validDraft,
   validEntry,
   validRates,
@@ -210,7 +211,8 @@ export function listOperations(companyId, page, search) {
          ROUND(rental_deposit_eur*100) AS deposit, rental_status AS status,
          rental_days AS days, DATEDIFF(rental_end_date,rental_start_date) AS duration,
          ROUND(rental_price_per_day_eur*100) AS daily,quantity AS qty,
-         UNIX_TIMESTAMP(rental_picked_up_at)*1000 AS collectedAt
+         UNIX_TIMESTAMP(rental_picked_up_at)*1000 AS collectedAt,
+         UNIX_TIMESTAMP(rental_returned_at)*1000 AS returnedAt
        FROM order_items i WHERE order_id IN (?) ORDER BY order_id,id`,
       [ids],
     );
@@ -265,6 +267,12 @@ export async function registerEntry(companyId, actor, data) {
         `SELECT ROUND((i.line_total_eur-i.rental_deposit_eur)*100) AS gross,
           ROUND(i.rental_deposit_eur*100) AS deposit,i.rental_status AS status,
           UNIX_TIMESTAMP(i.rental_picked_up_at)*1000 AS collectedAt,
+          UNIX_TIMESTAMP(i.rental_returned_at)*1000 AS returnedAt,
+          o.discount_total_eur AS discount,o.refunded_total_eur AS refunded,
+          o.paid_total_eur=o.total_eur AS settled,
+          i.rental_days=DATEDIFF(i.rental_end_date,i.rental_start_date)
+            AND i.rental_days>0 AND i.quantity>0 AND i.rental_price_per_day_eur>0
+            AND i.rental_days*i.quantity*i.rental_price_per_day_eur+i.rental_deposit_eur=i.line_total_eur AS consistent,
           UNIX_TIMESTAMP(o.paid_at)*1000 AS paidAt,${zip} AS postalCode,
           o.payment_status AS paymentStatus,o.status AS orderStatus
          FROM order_items i JOIN orders o ON o.id=i.order_id LEFT JOIN branches b ON b.id=o.branch_id
@@ -286,8 +294,8 @@ export async function registerEntry(companyId, actor, data) {
         data.kind === "advance" &&
         (item.orderStatus === "cancelled" ||
           item.paymentStatus !== "paid" ||
-          item.status === "cancelled" ||
-          (item.collectedAt && item.paidAt >= item.collectedAt))
+          item.discount || item.refunded || !item.settled || !item.consistent ||
+          rentalTiming(item) !== "prepaid")
       )
         return false;
       if (

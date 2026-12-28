@@ -11,6 +11,7 @@ type Settings = {
   revision: number;
   syncedAt: number | null;
   savedAt: number | null;
+  rentalVatId?: number | null;
   removed?: number;
   draft: Draft;
   catalog: {
@@ -133,7 +134,11 @@ export default function MoloniFiscalPanel({
             setNotice("");
           }}
         >
-          <option value="">{label("unset")}</option>
+          <option value="">
+            {key === "PT.rental" && !edits && !draft[key] && settings?.rentalVatId
+              ? "23 % · " + label("rentalServer") + " #" + settings.rentalVatId
+              : label("unset")}
+          </option>
           {options}
         </select>
       </label>

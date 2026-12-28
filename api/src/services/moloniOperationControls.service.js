@@ -1,16 +1,20 @@
 import { validDraft } from "./moloniOperations.service.js";
 import { lisbonMidnight } from "./moloniIssuance.service.js";
+import { rentalVatId } from "./moloniFiscal.service.js";
 
 // Each release needs its own document workflow. Neither the ordinary FR
 // approval nor a complete proposal releases any of these workflows.
 const controls = {
   shipping: {
     released: true,
+    start: "MOLONI_SHIPPING_START_DATE",
     approval: "MOLONI_SHIPPING_APPROVAL",
     rules: ["shippingSale", "shippingUsed"],
   },
   rental: {
-    released: false,
+    // Direct settlement only. Advances and guarantees never use the FR worker.
+    released: true,
+    start: "MOLONI_RENTAL_START_DATE",
     approval: "MOLONI_RENTAL_APPROVAL",
     rules: ["rental", "advance"],
   },
@@ -59,7 +63,7 @@ export function operationControls(settings, proposal, env = process.env) {
       const id = kind === "shipping" ? shipping : rental;
       if (!validId(id)) issues.push("service");
       else if (shipping === rental) issues.push("sharedService");
-      if (!vat23(kind === "shipping" ? "PT.sale" : "PT.rental"))
+      if (!(kind === "shipping" ? vat23("PT.sale") : rentalVatId(settings, env)))
         issues.push("vat");
     }
     if (kind === "giftCard") {
@@ -69,7 +73,7 @@ export function operationControls(settings, proposal, env = process.env) {
     }
     if (!env[control.approval]) issues.push("approval");
     else if (!current || env[control.approval] !== token) issues.push("mismatch");
-    if (kind === "shipping" && lisbonMidnight(env.MOLONI_SHIPPING_START_DATE) === null)
+    if (control.start && lisbonMidnight(env[control.start]) === null)
       issues.push("startDate");
     if (!control.released) issues.push("workflow");
     return { kind, missing, issues, enabled: !issues.length && !missing.length };
@@ -79,10 +83,11 @@ export function operationControls(settings, proposal, env = process.env) {
 export async function operationsAllowed(kinds, settings, loadProposal, paidAt) {
   if (!kinds.length) return true;
   if (!kinds.every((kind) => controls[kind]?.released === true)) return false;
-  // A later approval must not release deliveries paid before its own cutoff.
-  if (kinds.includes("shipping")) {
-    const start = lisbonMidnight(process.env.MOLONI_SHIPPING_START_DATE);
-    if (!process.env.MOLONI_SHIPPING_APPROVAL || start === null ||
+  // Mixed orders must clear every independent cutoff.
+  for (const kind of kinds) {
+    const control = controls[kind];
+    const start = lisbonMidnight(process.env[control.start]);
+    if (!process.env[control.approval] || start === null ||
         !Number.isSafeInteger(paidAt) || paidAt < start) return false;
   }
   const proposal = await loadProposal();

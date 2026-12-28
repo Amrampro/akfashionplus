@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { operationControls, operationsAllowed } from "../src/services/moloniOperationControls.service.js";
 import { operations } from "../src/services/moloniOperations.service.js";
+import { rentalVatId } from "../src/services/moloniFiscal.service.js";
 
 const settings = {
   companyId: 57, revision: 3, savedAt: 1,
@@ -30,7 +31,7 @@ test("the ordinary schedule never authorises any of the four operations", async 
   assert.deepEqual(states.map((x) => x.kind), Object.keys(approvals));
   assert.ok(states.every((x) => !x.enabled && !x.missing.length));
   for (const state of states)
-    assert.deepEqual(state.issues, ["approval", state.kind === "shipping" ? "startDate" : "workflow"]);
+    assert.deepEqual(state.issues, ["approval", ["shipping", "rental"].includes(state.kind) ? "startDate" : "workflow"]);
   const load = () => assert.fail("unreleased operations must not load a proposal");
   assert.equal(await operationsAllowed([], settings, load), true);
   for (const kind of [...Object.keys(approvals), "gift", "unknown"])
@@ -43,7 +44,7 @@ test("approvals are isolated and bound to the exact company, revision and propos
     const states = operationControls(settings, proposal, { ...env, [key]: "57:3:5" });
     for (const state of states) {
       assert.equal(state.issues.includes("approval"), state.kind !== kind);
-      assert.ok(state.issues.includes(state.kind === "shipping" ? "startDate" : "workflow") && !state.enabled);
+      assert.ok(state.issues.includes(["shipping", "rental"].includes(state.kind) ? "startDate" : "workflow") && !state.enabled);
     }
     for (const value of ["true", "57:3", "58:3:5", "57:2:5", "57:3:4"]) {
       const state = operationControls(settings, proposal, { ...env, [key]: value })
@@ -68,6 +69,25 @@ test("delivery needs a valid independent Lisbon date, saved rules and matching a
   }
   assert.equal(shipping({ MOLONI_SHIPPING_PRODUCT_ID: "12" }).enabled, false);
   assert.equal(shipping({}, { ...proposal, stale: true }).enabled, false);
+});
+
+test("rental tax staging is scoped, expires on revision changes and does not change approvals", () => {
+  const saved = { ...settings, draft: { "PT.sale": "vat:1" } };
+  const bound = { ...env, MOLONI_RENTAL_VAT: "57:3:1" };
+  assert.equal(rentalVatId(saved, bound), 1);
+  for (const change of [{ revision: 4 }, { companyId: 58 }, { savedAt: null },
+    { draft: { "PT.rental": "vat:99" } }, { catalog: { ...settings.catalog, zone: "AO" } },
+    { catalog: { ...settings.catalog, vat: [{ id: 1, value: 6 }] } }])
+    assert.equal(rentalVatId({ ...saved, ...change }, bound), null);
+  assert.equal(rentalVatId(saved, env), null);
+  assert.deepEqual(saved.draft, { "PT.sale": "vat:1" });
+  const states = (extra) => operationControls(saved, proposal, { ...bound, ...extra });
+  assert.deepEqual(states().find(s => s.kind === "rental").issues, ["approval", "startDate"]);
+  const approved = { MOLONI_RENTAL_START_DATE: "2027-01-01", MOLONI_RENTAL_APPROVAL: "57:3:5" };
+  assert.deepEqual(states(approved).filter(s => s.enabled).map(s => s.kind), ["rental"]);
+  for (const change of [{ MOLONI_RENTAL_PRODUCT_ID: "11" }, { MOLONI_RENTAL_VAT: "57:2:1" },
+    { MOLONI_RENTAL_APPROVAL: "57:3:6" }, { MOLONI_RENTAL_START_DATE: "2027-02-29" }])
+    assert.ok(states({ ...approved, ...change }).every(s => !s.enabled));
 });
 
 test("missing, stale and cross-company proposals cannot qualify", () => {

@@ -171,6 +171,21 @@ function freightShares(shipping, buckets) {
   return parts.map((p) => p.gross);
 }
 
+const lisbonDay = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Lisbon" });
+
+// Handover starts the rental, it does not prove that the service ended.
+export function rentalTiming({ status, collectedAt, returnedAt, paidAt }) {
+  const timestamp = (t) => Number.isSafeInteger(t) && t > 0 && t <= 8640000000000000;
+  if (!timestamp(paidAt)) return "review";
+  if (status === "reserved" && !collectedAt && !returnedAt) return "prepaid";
+  if (!timestamp(collectedAt)) return "review";
+  if (["active", "overdue"].includes(status) && !returnedAt) return "prepaid";
+  if (status !== "returned" || !timestamp(returnedAt) || returnedAt < collectedAt)
+    return "review";
+  if (paidAt < returnedAt) return "prepaid";
+  return lisbonDay.format(paidAt) === lisbonDay.format(returnedAt) ? "direct" : "review";
+}
+
 export function rentalAccount(item, entries, continental) {
   if (!amount(item.gross) || !amount(item.deposit)) return null;
   const totals = { advance: 0, refund: 0, compensation: 0, supplement: 0 };
@@ -204,7 +219,30 @@ export function rentalAccount(item, entries, continental) {
           .filter((e) => e.kind === "supplement")
           .reduce((n, e) => n + normal(e.amount), 0)
       : null,
-    prepaid: !item.collectedAt || item.paidAt < item.collectedAt,
+    prepaid: item.paidAt < item.collectedAt || rentalTiming(item) === "prepaid",
+  };
+}
+
+// Local reconciliation only: an amount still to document is NOT a second
+// payment. A zero balance still needs a final document with references.
+function rentalDocuments(item, account, paidAt) {
+  const timing = rentalTiming({ ...item, paidAt });
+  if (timing === "review" || (timing === "direct" && account.advance)) return null;
+  const references = account.entries.filter((e) => e.kind === "advance")
+    .map((e) => e.reference?.trim());
+  if (references.some((ref) => !ref) || new Set(references.map((r) => r.toUpperCase())).size !== references.length)
+    return null;
+  const gross = item.total - item.deposit;
+  return {
+    timing,
+    paidAt,
+    returnedAt: item.returnedAt ?? null,
+    net: gross - normal(gross),
+    pendingAdvance: account.prepaid ? account.final : 0,
+    pendingVat: account.prepaid ? account.finalVat : 0,
+    references,
+    finalReady: !!item.returnedAt && (!account.prepaid || account.final === 0),
+    finalNet: account.final - account.finalVat,
   };
 }
 
@@ -300,7 +338,9 @@ export function prepareOperation(order, items, entries, rates = []) {
         !row.account ||
         i.status === "cancelled" ||
         i.status === "not_applicable" ||
-        !i.days ||
+        !Number.isSafeInteger(i.days) || i.days <= 0 ||
+        !Number.isSafeInteger(i.qty) || i.qty <= 0 ||
+        !amount(i.daily) || i.daily === 0 ||
         i.days !== i.duration ||
         i.qty * i.days * i.daily !== gross
       )
@@ -322,6 +362,10 @@ export function prepareOperation(order, items, entries, rates = []) {
     ...part,
     vat: part.rate ? inclusive(part.gross, part.rate) : null,
   }));
+  rows.forEach((row, i) => {
+    if (row.account && continental && !review && row.vat != null)
+      row.account.documents = rentalDocuments(items[i], row.account, order.paidAt);
+  });
   const usedPort = shipping.find((s) => s.kind === "second_hand");
   if (usedPort && !review) {
     const used = rows.filter((r) => r.kind === "second_hand" && r.gross > 0)

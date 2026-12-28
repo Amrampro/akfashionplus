@@ -64,6 +64,16 @@ type Account = {
   supplementVat: number | null;
   prepaid: boolean;
   entries: Entry[];
+  documents?: {
+    paidAt: number;
+    returnedAt: number | null;
+    net: number;
+    pendingAdvance: number;
+    pendingVat: number;
+    references: string[];
+    finalReady: boolean;
+    finalNet: number;
+  } | null;
 };
 type Line = {
   kind: string;
@@ -470,7 +480,11 @@ function DraftRules({ companyId, setLocked }: Props) {
               {kind === "giftCard" && !issues.includes("payment") && !issues.includes("sharedPayment") && (
                 <strong>{label("control.linked")}{issues.length > 0 && " · "}</strong>
               )}
+              {kind === "rental" && !issues.includes("service") && !issues.includes("sharedService") && (
+                <strong>{label("control.rentalLinked")}{!issues.includes("vat") && " · 23 %"}{issues.length > 0 && " · "}</strong>
+              )}
               {issues.map((code) => label("control." + code)).join(" · ")}
+              {kind === "rental" && <p>{label("control.rentalScope")}</p>}
               {!!missing.length && (
                 <p>{label("control.missing")}: {missing.map(label).join(", ")}</p>
               )}
@@ -581,8 +595,9 @@ function Rental({
   const [kind, setKind] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const docs = account.documents;
   const options = [
-    ...(account.prepaid && account.final > 0 ? ["advance"] : []),
+    ...(docs && docs.pendingAdvance > 0 ? ["advance"] : []),
     ...(account.open > 0 ? ["refund", "compensation", "supplement"] : []),
   ];
   async function submit(form: HTMLFormElement) {
@@ -632,19 +647,37 @@ function Rental({
   }
   return (
     <div className="op-rental">
-      {account.prepaid && !account.advance && <p>{label("needsAdvance")}</p>}
-      {account.prepaid && (
+      {docs ? (
         <div>
-          {label("advance")} : {money(account.advance)}
-          {account.advanceVat != null &&
-            " · " + label("vat") + " " + money(account.advanceVat)}
+          <strong>{label("rentNet")} : {money(docs.net)}</strong>
+          {account.prepaid && (
+            <p>{label("advanceDate")} : {date(docs.paidAt)} · {money(item.gross)}</p>
+          )}
+          {docs.pendingAdvance > 0 && (
+            <p>
+              <b>{label("advancePending")} : {money(docs.pendingAdvance)}</b>
+              {" · "}{label("vat")} {money(docs.pendingVat)}
+            </p>
+          )}
+          {docs.references.length > 0 && account.advanceVat != null && (
+            <p>
+              {label("advanceDeduction")} : {money(account.advance)}
+              {" · "}{label("vat")} {money(account.advanceVat)}
+              {" · "}{docs.references.join(", ")}
+            </p>
+          )}
+          {docs.finalReady && docs.returnedAt && account.finalVat != null ? (
+            <p>
+              <b>{label("rentalFinal")} · {date(docs.returnedAt)}</b>
+              {" · "}{label("rentNet")} {money(docs.finalNet)}
+              {" · "}{label("vat")} {money(account.finalVat)}
+              {" · "}{label("final")} : {money(account.final)}
+            </p>
+          ) : (
+            <p>{label(docs.pendingAdvance ? "needsAdvance" : "awaitReturn")}</p>
+          )}
         </div>
-      )}
-      <div>
-        {label("final")} : {money(account.final)}
-        {account.finalVat != null &&
-          " · " + label("vat") + " " + money(account.finalVat)}
-      </div>
+      ) : <p>{label("review")}</p>}
       {item.deposit > 0 && (
         <div>
           {label("deposit")} : {money(item.deposit)} ·{" "}

@@ -140,6 +140,21 @@ export function reconcile(previous, catalog) {
 const decode = (value) =>
   typeof value === "string" ? JSON.parse(value) : value;
 
+// A service can be staged without rewriting the approved sales draft. The
+// binding expires on any revision change. Never replace an explicit selection.
+export function rentalVatId(settings, env = process.env) {
+  const { companyId, revision, savedAt, catalog, draft } = settings;
+  if (!savedAt || !Number.isSafeInteger(companyId) || companyId <= 0 ||
+      !Number.isSafeInteger(revision) || revision <= 0 || catalog?.zone !== "PT")
+    return null;
+  const selected = draft?.["PT.rental"];
+  const matches = catalog.vat?.filter((v) =>
+    Number.isSafeInteger(v.id) && v.id > 0 && v.value === 23 &&
+    (selected != null ? selected === "vat:" + v.id :
+      env.MOLONI_RENTAL_VAT === [companyId, revision, v.id].join(":")));
+  return matches?.length === 1 ? matches[0].id : null;
+}
+
 export async function fiscalSettings(companyId, connection = db) {
   const [[row]] = await connection.execute(
     `SELECT revision, catalog, draft, UNIX_TIMESTAMP(synced_at)*1000 AS syncedAt,
@@ -156,12 +171,13 @@ export async function fiscalSettings(companyId, connection = db) {
       syncedAt: null,
       savedAt: null,
     };
-  return {
+  const settings = {
     companyId,
     ...row,
     catalog: decode(row.catalog),
     draft: decode(row.draft),
   };
+  return { ...settings, rentalVatId: rentalVatId(settings) };
 }
 
 export function updateFiscalSettings({

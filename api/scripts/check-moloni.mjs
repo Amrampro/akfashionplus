@@ -15,6 +15,7 @@ import {
 import {
   fiscalCatalog,
   fiscalSettings,
+  rentalVatId,
   reconcile,
 } from "../src/services/moloniFiscal.service.js";
 import { invoiceConfig, invoicePolicy } from "../src/services/moloniIssuance.service.js";
@@ -435,14 +436,20 @@ async function reportControls(settings, proposal, catalog) {
     if (control.missing.length) details.push("regles a completer : " + control.missing.join(", "));
     console.log("[AKF-OPS]", labels[control.kind], control.enabled ? "ON" : "OFF", details.join(" ; "));
   }
-  if (process.env.MOLONI_SHIPPING_PRODUCT_ID) {
-    const shipping = controls.find((c) => c.kind === "shipping");
-    const configured = !shipping.issues.some((i) => ["service", "sharedService", "vat"].includes(i));
-    if (check(configured, "[AKF-OPS] Service de livraison distinct et TVA associee")) {
-      const label = "[AKF-OPS] AK-S-PORTES-PT : service visible, sans stock, TVA 23 %";
+  for (const [kind, key, reference] of [
+    ["shipping", "MOLONI_SHIPPING_PRODUCT_ID", "AK-S-PORTES-PT"],
+    ["rental", "MOLONI_RENTAL_PRODUCT_ID", "AK-S-ALUGUER-PT"],
+  ]) {
+    if (!process.env[key]) continue;
+    const control = controls.find((c) => c.kind === kind);
+    const taxId = kind === "rental" ? rentalVatId({ ...settings, catalog, draft })
+      : Number(draft["PT.sale"]?.slice(4));
+    const configured = taxId && !control.issues.some((i) => ["service", "sharedService", "vat"].includes(i));
+    if (check(configured, "[AKF-OPS] " + labels[kind] + " : service distinct et TVA associee")) {
+      const label = "[AKF-OPS] " + reference + " : service visible, sans stock, TVA 23 %";
       try {
-        await checkService(settings.companyId, Number(process.env.MOLONI_SHIPPING_PRODUCT_ID),
-          Number(draft["PT.sale"].slice(4)), AbortSignal.timeout(15000));
+        await checkService(settings.companyId, Number(process.env[key]), taxId,
+          AbortSignal.timeout(15000), kind);
         check(true, label);
       } catch {
         check(false, label);
@@ -469,6 +476,7 @@ async function checkTaxCodes() {
   await db.execute("SELECT branch_id,total_operations,total_aoa FROM v_pending_order_gifts LIMIT 0");
   console.log("[AKF-DB] commercial_021 : commandes, cadeaux et vue des retraits OK");
   await db.execute("SELECT kind,amount_cents FROM moloni_rental_entries LIMIT 0");
+  await db.execute("SELECT rental_picked_up_at,rental_returned_at,rental_price_per_day_eur,rental_deposit_eur FROM order_items LIMIT 0");
   await db.execute("SELECT subject,treatment FROM moloni_tax_reviews LIMIT 0");
   const saved = await readOperationRules(companyId);
   const before = await invoicePolicy(companyId);

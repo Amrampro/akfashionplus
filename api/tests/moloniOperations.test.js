@@ -10,6 +10,7 @@ import {
   market,
   splitShipping,
   rentalAccount,
+  rentalTiming,
   prepareOperation,
   validDraft,
   validRates,
@@ -245,6 +246,44 @@ test("freight increases only documented margin previews and preserves cents per 
   assert.ok(pickup.review && !pickup.shipping.length);
 });
 
+test("prepayment, evidence and final rental reconciliation never tax the deposit or collect twice", () => {
+  const item = { id: 8, type: "rental", status: "reserved", total: 32300, deposit: 20000,
+    qty: 2, days: 3, duration: 3, daily: 2050 };
+  const order = { ...pt, total: 32300, paid: 32300 };
+  const preview = (entries = [], changes = {}, changeOrder = {}) =>
+    prepareOperation({ ...order, ...changeOrder }, [{ ...item, ...changes }], entries).rows[0].account;
+  const before = preview();
+  assert.equal(before.open, 20000);
+  assert.deepEqual([before.documents.net, before.documents.pendingAdvance, before.documents.pendingVat],
+    [10000, 12300, 2300]);
+  const first = { itemId: 8, kind: "advance", reference: "FT A/1", amount: 6150 };
+  const returned = { status: "returned", collectedAt: 300, returnedAt: 400 };
+  const partial = preview([first], returned);
+  assert.equal(partial.documents.finalReady, false);
+  assert.equal(partial.documents.pendingAdvance, 6150);
+  assert.equal(partial.advanceVat + partial.finalVat, 2300);
+  assert.equal(preview([first, first], returned).documents, null);
+  const full = [first, { ...first, reference: "FT A/2" }];
+  assert.equal(preview(full).documents.finalReady, false);
+  const final = preview(full, returned);
+  assert.deepEqual(final.documents.references, ["FT A/1", "FT A/2"]);
+  assert.equal(final.documents.finalReady, true);
+  assert.deepEqual([final.final, final.finalVat, final.documents.finalNet, final.open], [0, 0, 0, 20000]);
+  for (const change of [{ country: "AO" }, { postalCode: "9000-001" }, { refunded: 500 }, { paid: 12300 }])
+    assert.ok(!preview(full, returned, change).documents);
+  assert.ok(!preview([], { daily: 2000 }).documents);
+  assert.ok(!preview([], { status: "lost" }).documents);
+});
+
+test("a handover alone does not close a rental and a delayed settlement needs review", () => {
+  const item = { status: "returned", collectedAt: 100, returnedAt: 300, paidAt: 300 };
+  assert.equal(rentalTiming(item), "direct");
+  assert.equal(rentalTiming({ ...item, paidAt: 299 }), "prepaid");
+  assert.equal(rentalTiming({ ...item, status: "active", returnedAt: null }), "prepaid");
+  for (const change of [{ returnedAt: null }, { paidAt: 86400300 }, { returnedAt: 99 }, { status: "damaged" }])
+    assert.equal(rentalTiming({ ...item, ...change }), "review");
+});
+
 test("advance VAT comes off only once; compensation, service and deposit refund stay separate", () => {
   const item = { gross: 12300, deposit: 20000, paidAt: 1, collectedAt: 2 };
   const events = [
@@ -362,6 +401,8 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
       rental_price_per_day_eur INT,quantity INT,rental_picked_up_at DATETIME);
     INSERT INTO order_items VALUES (1,1,1,'Rental','rental','new',0,323,200,'returned',1,'2027-01-03','2027-01-04',123,1,'2027-01-03'),
       (2,2,1,'Article','purchase','new',0,123,0,NULL,NULL,NULL,NULL,NULL,1,NULL);
+    ALTER TABLE order_items ADD rental_returned_at DATETIME;
+    UPDATE order_items SET rental_returned_at='2027-01-04' WHERE id=1;
     CREATE TABLE payments(id INT PRIMARY KEY,purpose TEXT,method TEXT,order_id INT,status TEXT,amount_eur INT,gift_card_id INT);
     INSERT INTO payments VALUES (1,'gift_card_purchase','stripe',NULL,'succeeded',50,7),
       (2,'order','gift_card',2,'succeeded',25,7);
@@ -467,6 +508,12 @@ test("operation evidence on isolated MariaDB", { skip: !port }, async (t) => {
       );
       const b = await rental();
       assert.deepEqual([b.finalVat, b.final, b.open], [1150, 6150, 0]);
+      assert.equal(b.documents.pendingAdvance, 6150);
+      assert.equal(await save({ version: 3, kind: "advance", reference: "A1", amount: 6150 }), false);
+      assert.ok(await save({ version: 3, kind: "advance", reference: "A2", amount: 6150 }));
+      const final = await rental();
+      assert.deepEqual(final.documents.references, ["A1", "A2"]);
+      assert.deepEqual([final.final, final.finalVat, final.documents.finalReady], [0, 0, true]);
     },
   );
   await t.test("gift destination is the actual counter, never inferred from payment or checkout defaults", async () => {
